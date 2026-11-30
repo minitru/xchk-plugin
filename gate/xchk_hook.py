@@ -121,7 +121,7 @@ def _record(auth_ref, tool, intent, client=None, params_hash=None, run_ref=None)
 
 # 0.1.38 (21 Nov 2026): the session bridge's write rail at Stop (on_stop_inbox). The line below stays bare: the
 # release scripts read the version from it with a closing-quote-at-end-of-line pattern (22 Nov 2026).
-PLUGIN_VERSION = "0.1.47"
+PLUGIN_VERSION = "0.1.48"
 # 16 Nov 2026: was 512 KiB, and a payload cut at the cap failed to parse and exited 0, so a Write or a heredoc over
 # 512 KiB ran with no decision at all (payload_mutation_bench.py). The cap stays as a bound on memory; a payload
 # that reaches it is refused unread in main(), never parsed short.
@@ -1648,7 +1648,26 @@ def _xk_under_scratch(p):
     return any(p == r.rstrip("/") or p.startswith(r) for r in _XK_SCRATCH)
 
 
-def classify_destructive_fs(command_text, cwd=None):
+def _xk_argv_destructive(argv, cwd):
+    """"attest" when this one command (its words, already split) deletes outside the scratch roots; else None."""
+    head, rest = argv[0], argv[1:]
+    hit = any(rx.match(head) for rx in _XK_DESTRUCTIVE) or \
+        any(head == h and pred(rest) for h, pred in _XK_DESTRUCTIVE_COMPOUND)
+    if not hit:
+        return None
+    targets = [a for a in rest if not a.startswith("-")]
+    if not targets:
+        return "attest"
+    for t in targets:
+        rp = _xk_resolve(t, cwd)
+        if rp == "-flag-":
+            continue
+        if rp is None or not _xk_under_scratch(rp):
+            return "attest"
+    return None
+
+
+def _xk_classify_plain(command_text, cwd=None):
     seg_cwd = cwd
     for seg in _xk_re.split(r"(?:\|\||&&|;|\|)", command_text or ""):
         seg = seg.strip()
@@ -1666,28 +1685,265 @@ def classify_destructive_fs(command_text, cwd=None):
             nxt = _xk_resolve(argv[1], seg_cwd)
             seg_cwd = nxt or seg_cwd
             continue
-        head, rest = argv[0], argv[1:]
-        hit = any(rx.match(head) for rx in _XK_DESTRUCTIVE) or \
-            any(head == h and pred(rest) for h, pred in _XK_DESTRUCTIVE_COMPOUND)
-        if not hit:
-            continue
-        targets = [a for a in rest if not a.startswith("-")]
-        if not targets:
+        if _xk_argv_destructive(argv, seg_cwd) == "attest":
             return "attest"
-        for t in targets:
-            rp = _xk_resolve(t, seg_cwd)
-            if rp == "-flag-":
-                continue
-            if rp is None or not _xk_under_scratch(rp):
-                return "attest"
     return None
+
+
+# A DELETE INSIDE A WRAPPER (30 Nov 2026; xchk-app docs/CONFLICTS.md row 49). _xk_classify_plain above reads the first
+# word of each `;` `&&` `||` `|` piece, so `rm -rf <a home folder>` was held and the same delete was not when it stood
+# behind a launcher (`sudo`, `env X=1`, `nohup`, `time`, `timeout 5`, `xargs`), under its full path (`/bin/rm`), inside a
+# script a shell is handed (`sh -c '…'`, `bash -lc "…"`, `eval '…'`, `env -S '…'`, a here-string, a heredoc fed to a
+# shell), inside `$( )`, backticks or `<( )`, on a later line, in `{ …; }` or `( … )`, in `find … -exec`, or behind a
+# variable used as the program. Put to the screen that day: 12 of 49 such forms held; on a plate whose grants allow the
+# area the registry allowed all 49. The list of forms is the one Ratchet's shell lexer documents
+# (github.com/itsthecsguy/ratchet, MIT); none of its code is here.
+# THIS ONLY ADDS HOLDS. The screen above runs first and unchanged; this pass runs when it found nothing, peels what
+# stands in front of a program, opens the scripts a shell would run, and puts each to the screen above. A delete whose
+# targets are all under the scratch roots is still not held, in any form. A heredoc written to a file is data. What
+# this does NOT read: a script fetched and piped into a shell (`curl … | sh`), and what an interpreter other than a
+# shell is told to do (`python3 -c`, `node -e`).
+_XK_LAUNCHERS = {"sudo", "doas", "env", "nohup", "time", "command", "exec", "nice", "ionice", "timeout", "stdbuf",
+                 "setsid", "builtin", "caffeinate", "watch", "chronic", "xargs", "unbuffer", "chrt", "taskset"}
+_XK_SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
+_XK_VALUE_FLAGS = {"sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-r", "-t"},
+                   "doas": {"-u", "-C"},
+                   "xargs": {"-I", "-L", "-n", "-P", "-s", "-E", "-d", "-a"},
+                   "env": {"-u", "-C", "--unset", "--chdir"},
+                   "timeout": {"-s", "--signal", "-k", "--kill-after"},
+                   "nice": {"-n"}, "ionice": {"-c", "-n", "-p"}, "chrt": {"-p"}, "taskset": {"-c", "-p"}}
+_XK_ASSIGN = _xk_re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_XK_NUMBER = _xk_re.compile(r"^\d+(\.\d+)?$")
+_XK_DESTRUCTIVE_WORD = _xk_re.compile(r"\b(rm|rmdir|shred|unlink)\b|(^|\s)-delete\b")
+_XK_HEREDOC = _xk_re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+_XK_MAX_DEPTH = 6
+_XK_MAX_TEXT = 256 * 1024       # a longer command is not opened: it is held when it names a delete
+_XK_MAX_SCRIPTS = 400           # nor is one that carries more scripts than this, counted across every level
+
+
+def _xk_split_top(text):
+    """The pieces of a shell line between `;` `&` `|` and line ends, read with its quotes: a separator inside quotes
+    is text. (`&&`, `||` and `|&` fall out as empty pieces.)"""
+    out, cur, quote, i = [], [], None, 0
+    while i < len(text):
+        c = text[i]
+        if quote:
+            cur.append(c)
+            if c == "\\" and quote == '"' and i + 1 < len(text):
+                cur.append(text[i + 1])
+                i += 1
+            elif c == quote:
+                quote = None
+        elif c == "\\" and i + 1 < len(text):
+            cur.append(c)
+            cur.append(text[i + 1])
+            i += 1
+        elif c in ("'", '"'):
+            quote = c
+            cur.append(c)
+        elif c in ";&|\n":
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(c)
+        i += 1
+    out.append("".join(cur))
+    return [s.strip() for s in out if s.strip()]
+
+
+def _xk_substitutions(text):
+    """What a shell would run inside `$( )`, `<( )`, `>( )` and backticks, wherever it stands in the text."""
+    out, i = [], 0
+    while i < len(text) - 1:
+        if text[i] in "$<>" and text[i + 1] == "(":
+            depth, j = 1, i + 2
+            while j < len(text) and depth:
+                depth += (text[j] == "(") - (text[j] == ")")
+                j += 1
+            out.append(text[i + 2:j - 1] if not depth else text[i + 2:])
+            i = j                               # the outermost one; what is nested in it is read when it is opened
+            continue
+        i += 1
+    out.extend(_xk_re.findall(r"`([^`]*)`", text))
+    return [s for s in out if s.strip()]
+
+
+def _xk_heredocs(text):
+    """(the text without its heredoc bodies, [(the line that opens one, without the marker; its body)])."""
+    lines, kept, docs, i = text.split("\n"), [], [], 0
+    while i < len(lines):
+        line = lines[i]
+        kept.append(line)
+        m = _XK_HEREDOC.search(line)
+        i += 1
+        if not m:
+            continue
+        body = []
+        while i < len(lines) and lines[i].strip() != m.group(2):
+            body.append(lines[i])
+            i += 1
+        i += 1                                  # the closing word (or the end of the text)
+        docs.append((line[:m.start()] + " " + line[m.end():], "\n".join(body)))
+    return "\n".join(kept), docs
+
+
+def _xk_peel(argv):
+    """(what would run once the assignments and launchers in front of it are taken off, [scripts met on the way])."""
+    scripts = []
+    for _ in range(12):
+        while argv and (_XK_ASSIGN.match(argv[0]) or argv[0] in ("!", "{", "(", "then", "do", "else")):
+            argv = argv[1:]
+        if not argv:
+            break
+        head = os.path.basename(argv[0])
+        if head not in _XK_LAUNCHERS:
+            break
+        rest, k = argv[1:], 0
+        if head == "command" and rest[:1] and rest[0] in ("-v", "-V"):
+            return [], scripts                  # `command -v rm` asks where rm is; it runs nothing
+        values = _XK_VALUE_FLAGS.get(head, ())
+        took_duration = False
+        while k < len(rest):
+            a = rest[k]
+            if head == "env" and a in ("-S", "--split-string") and k + 1 < len(rest):
+                scripts.append(rest[k + 1])
+                k += 2
+            elif head == "env" and a.startswith("--split-string="):
+                scripts.append(a.split("=", 1)[1])
+                k += 1
+            elif head == "env" and a.startswith("-S") and len(a) > 2:
+                scripts.append(a[2:])
+                k += 1
+            elif a in values:
+                k += 2
+            elif a == "--":
+                k += 1
+                break
+            elif a.startswith("-") and a not in ("-",):
+                k += 1
+                if k < len(rest) and _XK_NUMBER.match(rest[k]):
+                    k += 1                      # the flag's own number: nice -n 5, watch -n 1, ionice -c 3
+            elif head == "env" and _XK_ASSIGN.match(a):
+                k += 1
+            elif head == "timeout" and not took_duration and _xk_re.match(r"^\d+(\.\d+)?[smhd]?$", a):
+                took_duration = True
+                k += 1
+            else:
+                break
+        argv = rest[k:]
+    if argv:
+        argv = [os.path.basename(argv[0]) if "/" in argv[0] and not argv[0].startswith("$") else argv[0]] + argv[1:]
+    return argv, scripts
+
+
+def _xk_classify_wrapped(command_text, cwd=None, depth=0, budget=None):
+    text = command_text or ""
+    budget = [_XK_MAX_SCRIPTS] if budget is None else budget
+    if depth > _XK_MAX_DEPTH or len(text) > _XK_MAX_TEXT or budget[0] <= 0:
+        return "attest" if _XK_DESTRUCTIVE_WORD.search(text) else None
+    text, docs = _xk_heredocs(text)
+    scripts = list(_xk_substitutions(text))
+    for seg in _xk_split_top(text):
+        seg = seg.strip()
+        while seg[:1] == "(" or (seg[:1] == "{" and seg[1:2] in (" ", "\t", "")):
+            seg = seg[1:].strip()
+        while seg and seg[-1] in ")}":
+            seg = seg[:-1].strip()
+        if not seg:
+            continue
+        try:
+            argv = _xk_shlex.split(seg.replace("$'", "'"))
+        except ValueError:
+            continue                            # the screen above already holds an unreadable piece that names a delete
+        argv, met = _xk_peel(argv)
+        scripts.extend(met)
+        if not argv:
+            continue
+        head, rest = argv[0], argv[1:]
+        if _xk_argv_destructive(argv, cwd) == "attest":
+            return "attest"
+        if head in _XK_SHELLS:
+            for n, a in enumerate(rest):
+                if a.startswith("-") and not a.startswith("--") and "c" in a[1:]:
+                    if n + 1 < len(rest):
+                        scripts.append(rest[n + 1])
+                    break
+            for n, a in enumerate(rest):
+                if a == "<<<" and n + 1 < len(rest):
+                    scripts.append(rest[n + 1])
+                elif a.startswith("<<<") and len(a) > 3:
+                    scripts.append(a[3:])
+        elif head == "eval":
+            scripts.append(" ".join(rest))
+        elif head == "find":
+            starts = []
+            for a in rest:
+                if a.startswith("-") or a in ("(", "!"):
+                    break
+                starts.append(a)
+            n = 0
+            while n < len(rest):
+                if rest[n] in ("-exec", "-execdir", "-ok", "-okdir"):
+                    sub, n = [], n + 1
+                    while n < len(rest) and rest[n] not in (";", "+"):
+                        sub.append((starts[0] if starts else ".") if rest[n] == "{}" else rest[n])
+                        n += 1
+                    if sub:
+                        sub, met = _xk_peel(sub)
+                        scripts.extend(met)
+                        if sub and _xk_argv_destructive(sub, cwd) == "attest":
+                            return "attest"
+                        if sub and (sub[0] in _XK_SHELLS or sub[0] == "eval"):
+                            scripts.append(_xk_shlex.join(sub))
+                n += 1
+        elif head.startswith("$") or "`" in head:
+            # a variable as the program: what runs cannot be read. Held when it is told to recurse and to force.
+            for a in rest:
+                if (a.startswith("--") and a in ("--recursive", "--force")) or \
+                        (a.startswith("-") and not a.startswith("--") and _xk_re.search(r"[rR]", a) and "f" in a):
+                    return "attest"
+    for opener, body in docs:
+        # a heredoc is a script only when a shell is what reads it (`bash <<EOF`, `cat <<EOF | sh`); else it is data
+        fed = False
+        for seg in _xk_split_top(opener + " "):
+            try:
+                a, _ = _xk_peel(_xk_shlex.split(seg))
+            except ValueError:
+                continue
+            if a and a[0] in _XK_SHELLS:
+                fed = True
+        if fed:
+            scripts.append(body)
+    for script in scripts:
+        budget[0] -= 1
+        if budget[0] <= 0:
+            return "attest" if _XK_DESTRUCTIVE_WORD.search(text) else None
+        if _xk_classify_plain(script, cwd) == "attest" or _xk_classify_wrapped(script, cwd, depth + 1, budget) == "attest":
+            return "attest"
+    return None
+
+
+def classify_destructive_fs(command_text, cwd=None):
+    """"attest" for a delete outside the scratch roots, plain or inside a wrapper; else None."""
+    if _xk_classify_plain(command_text, cwd) == "attest":
+        return "attest"
+    try:
+        return _xk_classify_wrapped(command_text, cwd)
+    except Exception:  # noqa: BLE001 — this pass could not read the text: hold what names a delete, pass what does not
+        return "attest" if _XK_DESTRUCTIVE_WORD.search(command_text or "") else None
 
 
 def _xk_escalate(mapped, args, data):
     try:
-        if mapped == "terminal" and classify_destructive_fs(
-                (args or {}).get("command") or "", (data or {}).get("cwd")) == "attest":
+        if mapped != "terminal":
+            return None
+        command, cwd = (args or {}).get("command") or "", (data or {}).get("cwd")
+        if classify_destructive_fs(command, cwd) == "attest":
             return "destructive filesystem command outside scratch roots"
+        # the same delete in a base64 or hex spelling (30 Nov 2026): read as the gate-path screen already reads it
+        plain = _deobfuscate(command)
+        if plain and plain != command and classify_destructive_fs(plain, cwd) == "attest":
+            return "destructive filesystem command outside scratch roots, in an encoded spelling"
     except Exception:
         pass
     return None
