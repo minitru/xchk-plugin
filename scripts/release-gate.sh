@@ -54,6 +54,30 @@ for f in "$SRC/hooks/xchk_hook.py" "$SRC/xchk_client.py" "$PLUG/scripts/sync-gat
 done
 ok "all trees present"
 
+# THE TOKEN IS TRIED FIRST (30 Nov 2026). An ID token lasts an hour, and 0.1.46 was bumped, committed and tagged before
+# step 6 found its token dead ("Invalid token"). A request the registry must refuse for its body (no such harness)
+# answers 400 only to an admin it has authenticated; anything else means the publish would fail, so nothing starts.
+PROBE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer ${XCHK_ADMIN_TOKEN}" --data '{"harness":"-"}' "${BASE%/}/api/gate-releases" 2>/dev/null || true)"
+[[ "$PROBE" == "400" ]] || die "the registry at $BASE does not accept this token as an admin's (HTTP $PROBE): get a fresh one from pewpew there and export it. Nothing was changed."
+ok "$BASE accepts the token"
+
+# A RE-RUN PICKS UP WHERE THE LAST ONE STOPPED (30 Nov 2026; Sean: "can we fix the script to be idempotent?"). The same
+# command, run again after a failure, used to stop at the preflight: the source was already bumped, so it no longer
+# matched the live hook. Now: source at this version WITH its tag means steps 1-5 are done, so this goes on to publish
+# and install, as `publish` does; source at this version with NO tag means a run stopped before step 5, so steps 1-5
+# run again and each skips what is already done.
+PARTIAL=""
+if [[ "$RESUME" != "publish" ]] && grep -qE "^PLUGIN_VERSION\s*=\s*[\"']$NEW_VER[\"']" "$SRC/hooks/xchk_hook.py"; then
+  if ( cd "$PLUG" && git rev-parse -q --verify "refs/tags/v$NEW_VER" >/dev/null ); then
+    ok "source says $NEW_VER and tag v$NEW_VER exists: steps 1-5 are done; going on to publish and install"
+    RESUME="publish"
+  else
+    ok "source says $NEW_VER and there is no tag v$NEW_VER: an earlier run stopped before step 5; steps 1-5 run again, each skipping what is done"
+    PARTIAL=1
+  fi
+fi
+
 if [[ "$RESUME" == "publish" ]]; then
   say "RESUME: steps 1-5 assumed done — publishing + installing v$NEW_VER only"
   grep -qE "^PLUGIN_VERSION\s*=\s*[\"']$NEW_VER[\"']" "$SRC/hooks/xchk_hook.py" \
@@ -62,14 +86,16 @@ if [[ "$RESUME" == "publish" ]]; then
     || die "tag v$NEW_VER does not exist — steps 1-5 did not complete; run without 'publish'"
   ok "source says $NEW_VER and tag v$NEW_VER exists"
 else
+if [[ -z "$PARTIAL" ]]; then
 [[ "$(sha "$SRC/hooks/xchk_hook.py")" == "$(sha "$LIVE/hooks/xchk_hook.py")" ]] \
   || die "source hook and LIVE hook differ BEFORE we start — they must already be identical (patch both first)"
 ok "source hook == live hook (pre-bump)"
+fi
 
 CUR_VER="$(grep -E '^PLUGIN_VERSION\s*=' "$SRC/hooks/xchk_hook.py" | head -1 | sed -E 's/.*["'"'"']([^"'"'"']+)["'"'"'].*/\1/')"
 [[ -n "$CUR_VER" ]] || die "could not find a line like PLUGIN_VERSION = \"x.y.z\" in $SRC/hooks/xchk_hook.py — paste: grep -n VERSION $SRC/hooks/xchk_hook.py"
 ok "current PLUGIN_VERSION = $CUR_VER  →  releasing $NEW_VER"
-[[ "$CUR_VER" != "$NEW_VER" ]] || die "source already says $NEW_VER — pick a new version or clear the bump"
+[[ "$CUR_VER" != "$NEW_VER" || -n "$PARTIAL" ]] || die "source already says $NEW_VER — pick a new version or clear the bump"
 
 # ---------- 1. bump ----------
 say "1. bump version in source of truth + plugin.json files"
@@ -99,7 +125,8 @@ say "2. commit + push xchk-app source of truth"
   && for f in hooks/xchk_hook.py hooks/xchk_prompt_hook.py hooks/xchk_compact_screen.py hooks/xchk_outcome_hook.py hooks/xchk_act_reading.py hooks/xchk_inbox_wait.py hooks/hooks.json tests/test_inbox_wait.py xchk_client.py xchk_labels.py install-claude-xchk.sh; do \
        if [[ -f "examples/claude-attestation-guardrails/$f" ]]; then git add "examples/claude-attestation-guardrails/$f"; fi; done \
   && if [[ -f examples/hermes-attestation-guardrails/xchk_labels.py ]]; then git add examples/hermes-attestation-guardrails/xchk_labels.py; fi \
-  && git commit -q -m "gate source: PLUGIN_VERSION $NEW_VER" \
+  && for t in examples/claude-attestation-guardrails/tests/test_*.py; do if [[ -f "$t" ]]; then git add "$t"; fi; done \
+  && { git diff --cached --quiet || git commit -q -m "gate source: PLUGIN_VERSION $NEW_VER"; } \
   && git push -q && ok "xchk-app $(git log --oneline -1)" ) || die "xchk-app commit/push failed"
 
 # ---------- 3. re-vendor + manifests ----------
@@ -118,11 +145,11 @@ ok "both manifests hash the exact source bytes (hook ${HOOK_SHA:0:12}…, client
 # ---------- 4. commit plugin ----------
 say "4. commit xchk-plugin"
 ( cd "$PLUG" \
-  && git add gate/ MANIFEST.sha256 MANIFEST.standalone.sha256 \
+  && git add gate/ MANIFEST.sha256 MANIFEST.standalone.sha256 hooks/hooks.json \
   && { [[ -f plugin.json ]] && git add plugin.json || true; } \
   && { [[ -f .claude-plugin/plugin.json ]] && git add .claude-plugin/plugin.json || true; } \
-  && git commit -q -m "xchk-plugin v$NEW_VER — manifests match the running gate" \
-  && ok "xchk-plugin $(git log --oneline -1)" ) || die "xchk-plugin commit failed (nothing to commit is also a failure here — the bump should have changed files)"
+  && { if git diff --cached --quiet; then [[ -n "$PARTIAL" ]]; else git commit -q -m "xchk-plugin v$NEW_VER — manifests match the running gate"; fi; } \
+  && ok "xchk-plugin $(git log --oneline -1)" ) || die "xchk-plugin commit failed (nothing to commit is also a failure on a first run — the bump should have changed files)"
 
 # ---------- 5. signed tag ----------
 say "5. signed tag v$NEW_VER + push --follow-tags"
@@ -179,10 +206,17 @@ install_copy() {
   local dir="$1"
   cp "$dir/hooks/xchk_hook.py" "$dir/hooks/xchk_hook.py.bak.release.$STAMP"
   [[ -f "$dir/xchk_client.py" ]] && cp "$dir/xchk_client.py" "$dir/xchk_client.py.bak.release.$STAMP"
-  cp "$SRC/hooks/xchk_hook.py"  "$dir/hooks/xchk_hook.py"
-  cp "$SRC/xchk_client.py"      "$dir/xchk_client.py"
-  # the background waiter (30 Nov 2026): the manifest laid below names it, so a copy without it would report "modified"
-  [[ -f "$SRC/hooks/xchk_inbox_wait.py" ]] && cp "$SRC/hooks/xchk_inbox_wait.py" "$dir/hooks/xchk_inbox_wait.py"
+  # EVERY FILE THE MANIFEST NAMES (30 Nov 2026). This laid the hook, the client and the waiter by name; 0.1.46 changed
+  # the outcome hook, which is in the manifest laid below and was not copied, so the copy would have reported
+  # "modified" until the copy refresher ran. The manifest is the list; a file it names that the source lacks stops here.
+  local _sum _path
+  while read -r _sum _path; do
+    [[ "$_sum" =~ ^[0-9a-f]{64}$ && -n "$_path" ]] || continue
+    [[ -f "$SRC/$_path" ]] || die "$_path is in the standalone manifest and not in the source"
+    [[ "$(sha "$SRC/$_path")" == "$_sum" ]] || die "$_path in the source is not the bytes the manifest names"
+    mkdir -p "$dir/$(dirname "$_path")"
+    cp "$SRC/$_path" "$dir/$_path"
+  done < "$PLUG/MANIFEST.standalone.sha256"
   local man; man="$(ls "$dir" | grep -i '^MANIFEST' | grep -v '\.bak\.' | head -1 || true)"
   if [[ -n "$man" ]]; then
     cp "$dir/$man" "$dir/$man.bak.release.$STAMP"
