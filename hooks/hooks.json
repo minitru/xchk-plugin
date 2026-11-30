@@ -39,6 +39,11 @@
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/gate/xchk_hook.py\"",
             "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/gate/xchk_inbox_wait.py\"",
+            "asyncRewake": true
           }
         ]
       }

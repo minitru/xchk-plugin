@@ -96,7 +96,7 @@ python3 -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" "$SRC/hooks/xch
 # ---------- 2. commit source of truth ----------
 say "2. commit + push xchk-app source of truth"
 ( cd "$APP" \
-  && for f in hooks/xchk_hook.py hooks/xchk_prompt_hook.py hooks/xchk_compact_screen.py hooks/xchk_outcome_hook.py hooks/xchk_act_reading.py xchk_client.py xchk_labels.py install-claude-xchk.sh; do \
+  && for f in hooks/xchk_hook.py hooks/xchk_prompt_hook.py hooks/xchk_compact_screen.py hooks/xchk_outcome_hook.py hooks/xchk_act_reading.py hooks/xchk_inbox_wait.py hooks/hooks.json tests/test_inbox_wait.py xchk_client.py xchk_labels.py install-claude-xchk.sh; do \
        if [[ -f "examples/claude-attestation-guardrails/$f" ]]; then git add "examples/claude-attestation-guardrails/$f"; fi; done \
   && if [[ -f examples/hermes-attestation-guardrails/xchk_labels.py ]]; then git add examples/hermes-attestation-guardrails/xchk_labels.py; fi \
   && git commit -q -m "gate source: PLUGIN_VERSION $NEW_VER" \
@@ -181,6 +181,8 @@ install_copy() {
   [[ -f "$dir/xchk_client.py" ]] && cp "$dir/xchk_client.py" "$dir/xchk_client.py.bak.release.$STAMP"
   cp "$SRC/hooks/xchk_hook.py"  "$dir/hooks/xchk_hook.py"
   cp "$SRC/xchk_client.py"      "$dir/xchk_client.py"
+  # the background waiter (30 Nov 2026): the manifest laid below names it, so a copy without it would report "modified"
+  [[ -f "$SRC/hooks/xchk_inbox_wait.py" ]] && cp "$SRC/hooks/xchk_inbox_wait.py" "$dir/hooks/xchk_inbox_wait.py"
   local man; man="$(ls "$dir" | grep -i '^MANIFEST' | grep -v '\.bak\.' | head -1 || true)"
   if [[ -n "$man" ]]; then
     cp "$dir/$man" "$dir/$man.bak.release.$STAMP"

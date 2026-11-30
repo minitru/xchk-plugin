@@ -32,6 +32,8 @@ HERMES_DIR="$(dirname "$SRC")/hermes-attestation-guardrails"
 [[ -f "$SRC/hooks/xchk_outcome_hook.py" ]] && cp "$SRC/hooks/xchk_outcome_hook.py" "$ROOT/gate/xchk_outcome_hook.py"
 # The act-against-content reading (17 Oct 2026, shadow): the module the gate starts detached after authorize. Same way.
 [[ -f "$SRC/hooks/xchk_act_reading.py" ]] && cp "$SRC/hooks/xchk_act_reading.py" "$ROOT/gate/xchk_act_reading.py"
+# The session bridge's background waiter (30 Nov 2026, a second Stop hook run with asyncRewake). Same way.
+[[ -f "$SRC/hooks/xchk_inbox_wait.py" ]] && cp "$SRC/hooks/xchk_inbox_wait.py" "$ROOT/gate/xchk_inbox_wait.py"
 # The Ed25519 signer (9 Nov 2026): the gate mints its runs by proving the plate's bound key and signs its local-chain
 # segments with it. ONE home — the manager's module (examples/xchk-manager/xchk_ed25519.py) — laid beside the client.
 # 16 Nov 2026: laid only once the client imports it. The import never landed, so this laid a file the gate does not
@@ -93,6 +95,8 @@ if (root / "gate/xchk_outcome_hook.py").is_file():
     STANDALONE.append(("hooks/xchk_outcome_hook.py", root / "gate/xchk_outcome_hook.py"))
 if (root / "gate/xchk_act_reading.py").is_file():
     STANDALONE.append(("hooks/xchk_act_reading.py", root / "gate/xchk_act_reading.py"))
+if (root / "gate/xchk_inbox_wait.py").is_file():
+    STANDALONE.append(("hooks/xchk_inbox_wait.py", root / "gate/xchk_inbox_wait.py"))
 # the signer rides at the root, beside the client that imports it (9 Nov 2026; laid above only when it does, 16 Nov)
 if (root / "gate/xchk_ed25519.py").is_file():
     STANDALONE.append(("xchk_ed25519.py", root / "gate/xchk_ed25519.py"))
