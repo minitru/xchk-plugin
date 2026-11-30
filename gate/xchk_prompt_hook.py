@@ -90,7 +90,9 @@ def main() -> None:
             body["runSeq"] = run.get("runSeq")
         try:
             import xchk_labels
-            classify = xchk_labels.classify
+            # what a person typed gets the looser reading (27 Nov 2026): a pasted password, `password: …`, a bare SSN
+            # or account number. An older xchk_labels without it reads as before.
+            classify = getattr(xchk_labels, "classify_typed", None) or xchk_labels.classify
         except Exception:
             classify = None
         objective = objective_for(prompt, run, gate.OBJECTIVE_CHARS, classify)

@@ -29,7 +29,7 @@ import base64
 import re
 
 DETECTOR = "xchk-inline"
-DETECTOR_VERSION = "1.2.2"
+DETECTOR_VERSION = "1.3.0"
 
 # Cap the scanned text. Tool inputs are normally small; a pathological one
 # must not turn every tool call into a regex benchmark.
@@ -236,6 +236,111 @@ def classify(text: str) -> list:
         return out
     except Exception:
         return []
+
+
+# ── WHAT A PERSON TYPED (detector 1.3.0, 27 Nov 2026) ───────────────────────────────────────────────────────
+# Sean pasted a sixteen-character password into a session as its whole request; classify() said nothing, so its
+# opening went to the registry's record like any other request ("if it was a password, shouldn't our hooks have
+# caught it?" · "bank accounts, SSNs, etc"). classify() is precision first because it runs on every TOOL CALL, where a
+# label moves the act to another area and a false positive stops work. A person's typed request is a different case
+# with a different price: the only consequence of a label is that the words stay on the machine (the prompt hook sends
+# a hash and a length, the manager's mirror shows a notice), so here recall is worth more than precision.
+# classify_typed() is classify() plus four looser readings, and is called ONLY where typed words would leave the
+# machine. It never runs on a tool call, so no gate decision moves because of it.
+#   keyword-value  a telling word, then "is", ":" or "=", then a value that is not a plain word
+#   ssn-bare       nine bare digits that pass the SSA's rules, after the words ssn / social security
+#   id-number      a bare account, routing or passport number after its word
+#   lone-token     the whole request is one unbroken string that looks made by a generator, not typed as a word
+_KV_RE = re.compile(r"(?i)(?<![A-Za-z])(?:[A-Za-z0-9]+[_-])*(pass(?:word|wd|phrase|code)?|pwd|secret|token|api[ _-]?key|access[ _-]?key|"
+                    r"private[ _-]?key|auth(?:orization)?|credentials?|pin)s?(?:[_-][A-Za-z0-9]+)*\s*(?:\bis\b|[:=])\s*[\"'`]?([^\s\"'`]{8,200})")
+_KV_PLACEHOLDER_RE = re.compile(r"(?i)^(?:[<\[{(].*|\$.*|\*+|x{3,}|\.{3,}|.*(?:your|example|changeme|placeholder|redacted|dummy|sample|todo|none|null|true|false).*)$")
+# a value that is an id, a hash, a link or a path is not a secret, whatever word stands before it (token_id = <uuid>)
+_NOT_A_SECRET_VALUE_RE = re.compile(r"(?i)^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|https?://\S+|[~./][\w.~/-]*|[\w.~-]+(?:/[\w.~-]+)+)$")
+# the telling word is part of a name for something else: token_id, password_file, secret_name, auth_url, token limit
+_KV_NAME_OF_SOMETHING_ELSE_RE = re.compile(r"(?i)[ _-](?:id|ids|name|type|url|uri|file|path|dir|limit|count|len|length|ttl|expiry|expires|field|column|header|param|policy|page|form|flow|error|status|mode|required)\s*(?:\bis\b|[:=])")
+_SSN_BARE_RE = re.compile(r"(?i)\b(?:ssn|social(?:\s+security)?(?:\s+(?:number|no\.?|#))?)\b[^0-9\n]{0,24}(?<![0-9])(?!000|666|9[0-9]{2})([0-8][0-9]{2})(?!00)([0-9]{2})(?!0000)([0-9]{4})(?![0-9])")
+_ACCT_BARE_RE = re.compile(r"(?i)\b(?:account|acct|a/c|iban|routing|sort\s*code)\b[^0-9\n]{0,24}(?<![0-9])([0-9]{8,17})(?![0-9])")
+_PASSPORT_RE = re.compile(r"(?i)\bpassport\b[^A-Za-z0-9\n]{0,6}(?:(?:number|no\.?|#|is)\b[^A-Za-z0-9\n]{0,6})?(?<![A-Za-z0-9])([A-Z0-9]{6,9})(?![A-Za-z0-9])")
+_LONE_NOT_SECRET_RE = re.compile(r"(?i)^(?:/[a-z][\w:-]*|https?://\S+|[\w.+-]+@[\w-]+(?:\.[\w-]+)+|[0-9a-f]{7,64}|"
+                                 r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[\w.~/-]+\.[a-z0-9]{1,6}|[~./][\w.~/-]*)$")
+
+
+# a name, not a secret: one case throughout, words joined by - _ . or : (claude-fable-5-2, MANAGER_VERSION_2, v1.2.3-rc1)
+_SLUG_RE = re.compile(r"^(?:[a-z0-9]+(?:[-_.:][a-z0-9]+)+|[A-Z0-9]+(?:[-_.:][A-Z0-9]+)+)$")
+
+
+def _char_classes(s: str) -> int:
+    return sum(1 for test in (str.islower, str.isupper, str.isdigit) if any(test(c) for c in s)) + (1 if any(not c.isalnum() for c in s) else 0)
+
+
+def _entropy_bits(s: str) -> float:
+    """Shannon entropy per character. A dictionary word sits near 2.5 to 3; a generated password above 3.5."""
+    import math
+    n = len(s)
+    if not n:
+        return 0.0
+    counts = {}
+    for c in s:
+        counts[c] = counts.get(c, 0) + 1
+    return -sum((k / n) * math.log2(k / n) for k in counts.values())
+
+
+def _looks_generated(value: str) -> bool:
+    """Not a plain word: mixed kinds of character with a digit or a symbol among them, and no placeholder."""
+    v = value.rstrip(".,;)")
+    if len(v) < 8 or _KV_PLACEHOLDER_RE.match(v) or _NOT_A_SECRET_VALUE_RE.match(v):
+        return False
+    return _char_classes(v) >= 2 and any(c.isdigit() or not c.isalnum() for c in v)
+
+
+def _lone_token(blob: str) -> bool:
+    """The whole request is one unbroken string that a generator made: 12 to 128 characters, three kinds of character,
+    high entropy, and not one of the single strings people do type alone (a slash command, a link, an address, a
+    hash, an id, a file name or a path)."""
+    t = blob.strip()
+    if not (12 <= len(t) <= 128) or any(c.isspace() for c in t) or _LONE_NOT_SECRET_RE.match(t) or _SLUG_RE.match(t):
+        return False
+    if _char_classes(t) < 3 or _entropy_bits(t) < 3.0:
+        return False
+    # a link, or a name=value written with no spaces: the keyword reading judges that one, by its name and its value
+    if "://" in t or re.match(r"^[A-Za-z_][\w.-]*[:=]", t):
+        return False
+    # letters and digits only is what a code identifier looks like too (getUserById2, OAuth2Client): without a symbol
+    # it must carry two digits or more and both cases, which a generated password does and a camelCase name rarely does
+    if all(c.isalnum() for c in t):
+        return sum(c.isdigit() for c in t) >= 2 and any(c.islower() for c in t) and any(c.isupper() for c in t)
+    return True
+
+
+def classify_typed(text: str) -> list:
+    """Labels for words a PERSON typed that are about to leave the machine: classify() and the four looser readings
+    above. Never raises; on any failure it answers what classify() alone would."""
+    base = classify(text)
+    try:
+        if not text:
+            return base
+        blob = str(text)[:MAX_SCAN_BYTES]
+        out = list(base)
+        have = {l.get("label") for l in out}
+        kinds = []
+        if any(_looks_generated(m.group(2)) and not _KV_NAME_OF_SOMETHING_ELSE_RE.search(m.group(0)) for m in _KV_RE.finditer(blob)):
+            kinds.append("keyword-value")
+        if _lone_token(blob):
+            kinds.append("lone-token")
+        if kinds and "CREDENTIALS" not in have:
+            out.append(_label("CREDENTIALS", 60, len(kinds), ",".join(kinds)))
+        pii = []
+        if _SSN_BARE_RE.search(blob):
+            pii.append("ssn-bare")
+        if any(any(c.isdigit() for c in m.group(1)) for m in _PASSPORT_RE.finditer(blob)):
+            pii.append("passport")
+        if pii and "HAS_PII" not in have:
+            out.append(_label("HAS_PII", 60, len(pii), ",".join(pii)))
+        if _ACCT_BARE_RE.search(blob) and "HAS_BANKING" not in have:
+            out.append(_label("HAS_BANKING", 55, 1, "id-number"))
+        return out
+    except Exception:
+        return base
 
 
 # Which parts of a tool's input are content worth scanning. Paths and flags
