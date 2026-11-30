@@ -108,6 +108,11 @@ def main() -> None:
         client = gate.make_client(cfg)
         if not getattr(client, "configured", False):
             return
+        # One answer per Grok event (30 Nov 2026): the outcome is filed by the first of Grok's two registrations to
+        # run; the second finds the first's sealed note and files nothing. getattr: beside a gate that predates it.
+        answered = getattr(gate, "grok_answered", None)
+        if answered and answered(raw, cfg) is not None:
+            return
         mapped = gate.TOOL_MAP.get(tool_name)
         if not mapped:
             if tool_name in gate.UNGATED_TOOLS:
@@ -133,6 +138,8 @@ def main() -> None:
         if run and run.get("runSeq") is not None:
             body["runSeq"] = run["runSeq"]
         client.request("POST", "/api/agents/outcome", body=body, timeout=5)
+        if answered:
+            gate.grok_answer_mark(raw, cfg, "")
         # 17 Oct 2026: the answer stays on the host, for the act-against-content reading made at the next act
         # (xchk_act_reading.py). Cut at 6,000 characters, the paper's limit; past it the content is not read.
         try:

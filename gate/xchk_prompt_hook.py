@@ -72,6 +72,13 @@ def main() -> None:
         client = gate.make_client(cfg)
         if not getattr(client, "configured", False):
             return
+        # One answer per Grok event (30 Nov 2026): Grok runs this hook through its own registration and through
+        # Claude Code's; the first files the prompt and leaves a sealed note, the second finds it and files nothing.
+        # getattr: beside a gate that predates it, as it was. See GROK_ANSWER_TTL_SEC in the gate.
+        answered = getattr(gate, "grok_answered", None)
+        event_bytes = raw.encode("utf-8", "replace")
+        if answered and answered(event_bytes, cfg) is not None:
+            return
         # Cursor sends conversation_id; Antigravity-style payloads conversationId (27 Sep 2026)
         session_id = str(data.get("session_id") or data.get("conversation_id") or data.get("conversationId") or "")
         run = gate.load_run(session_id) or gate.dispatch(client, session_id)
@@ -99,6 +106,8 @@ def main() -> None:
         if objective:
             body["declaredObjective"] = objective
         client.request("POST", "/api/agents/session-intent", body=body, timeout=5)
+        if answered:
+            gate.grok_answer_mark(event_bytes, cfg, "")
         # 17 Oct 2026: the requests stay on the host, for the act-against-content reading (xchk_act_reading.py)
         try:
             import time as _time

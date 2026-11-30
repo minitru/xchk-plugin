@@ -121,7 +121,7 @@ def _record(auth_ref, tool, intent, client=None, params_hash=None, run_ref=None)
 
 # 0.1.38 (21 Nov 2026): the session bridge's write rail at Stop (on_stop_inbox). The line below stays bare: the
 # release scripts read the version from it with a closing-quote-at-end-of-line pattern (22 Nov 2026).
-PLUGIN_VERSION = "0.1.46"
+PLUGIN_VERSION = "0.1.47"
 # 16 Nov 2026: was 512 KiB, and a payload cut at the cap failed to parse and exited 0, so a Write or a heredoc over
 # 512 KiB ran with no decision at all (payload_mutation_bench.py). The cap stays as a bound on memory; a payload
 # that reaches it is refused unread in main(), never parsed short.
@@ -263,6 +263,15 @@ GATE_ENV_NAMES = ("XCHK_FAIL_CLOSED", "XCHK_CONFIG", "XCHK_STATE_DIR",
                   "XCHK_BASE", "XCHK_ALLOW_INSECURE")
 
 
+def grok_homes() -> list:
+    """Where Grok keeps its hooks and config: ~/.grok, and GROK_HOME when this process was handed one."""
+    homes = [Path.home() / ".grok"]
+    env = os.environ.get("GROK_HOME")
+    if env and Path(env).expanduser() not in homes:
+        homes.append(Path(env).expanduser())
+    return homes
+
+
 def protected_roots() -> list:
     """Files and directory prefixes no grant may authorize modification of.
     Computed per call, after apply_harness(): STATE_DIR and CONFIG_PATH honour
@@ -288,6 +297,9 @@ def protected_roots() -> list:
         home / ".gemini" / "config" / "mcp_config.json", # Antigravity MCP wrapper binding
         home / ".copilot" / "hooks",                     # Copilot CLI hook files (19 Oct 2026)
         home / ".copilot" / "settings.json",             # Copilot CLI settings: carries disableAllHooks (19 Oct 2026)
+        # Grok CLI (30 Nov 2026): its hook files, its config (hooks can be declared there, and [compat.claude] hooks
+        # decides whether Claude Code's registration reaches Grok at all), and the list of hooks a person switched off.
+        *(g / n for g in grok_homes() for n in ("hooks", "config.toml", "disabled-hooks")),
         *(home / n for n in SHELL_INIT_NAMES),     # future-session environment
     ]
 
@@ -670,6 +682,108 @@ def grok_cut_short(data) -> bool:
     """Grok cuts a tool input over 128 KiB and says so (toolInputTruncated). A cut string hides its end, so a screen
     of it screens only the opening; such a call is refused."""
     return bool(HARNESS == "grok" and isinstance(data, dict) and data.get("toolInputTruncated") is True)
+
+
+# ONE ANSWER PER GROK EVENT (30 Nov 2026). A fitted Grok has two registrations of this gate: its own file in
+# ~/.grok/hooks/ (the Grok adapter writes it, with failClosed and the long timeout) and Claude Code's settings, which
+# Grok also runs. Measured that day with Grok 1.0.92 and both registrations on a recorder: every event reached both,
+# one after the other, Grok's own file first, with the same bytes on stdin. Each is its own process, so every Grok
+# tool call would be authorized twice and recorded twice, an attest asked of the owner twice, and each prompt and
+# outcome filed twice.
+# Neither registration may be the one that stands down because the other exists. Whether the other will run cannot be
+# known from here: a hook file can be on disk and not loaded (Grok reads its hooks at session start), or loaded and
+# switched off (disabled-hooks), and a rule that reads a file is a rule an agent can satisfy by writing that file.
+# So nothing stands down. The first process to see an event handles it in full and leaves its answer in a note named
+# by the event's own bytes and SEALED with the plate's key (HMAC-SHA256). The second process, whichever registration
+# started it, finds the note, checks the seal, repeats the answer word for word and asks the registry nothing. A note
+# that is missing, old, already used or not sealed with the key is no note: the second process gates in full. The
+# failure is a call recorded twice, never a call nobody answered. An agent can write any file it likes into the
+# folder; without the key it cannot write one this reads. The note is used once and lasts GROK_ANSWER_TTL_SEC.
+# Bound to the event's bytes: Grok's payload carries its own timestamp and tool-use id, so a note answers that event
+# and no later one. The prompt and outcome hooks ask here too (one home).
+GROK_ANSWER_TTL_SEC = 60
+
+
+def _grok_answer_note(raw: bytes):
+    import hashlib
+    digest = hashlib.sha256(raw).hexdigest()
+    return digest, STATE_DIR / "answered" / f"{digest}.json"
+
+
+def _grok_answer_seal(key: str, digest: str, at: str, answer: str) -> str:
+    import hashlib
+    import hmac
+    body = "\0".join(("xchk-grok-answer-v1", digest, at, answer))
+    return hmac.new(key.encode("utf-8"), body.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def grok_answered(raw, cfg):
+    """The answer another process of this gate already gave to this very event, or None when there is none to
+    trust. "" is an answer (an event the gate handled and said nothing to). Never raises."""
+    key = str((cfg or {}).get("api_key") or "")
+    if HARNESS != "grok" or not key or not isinstance(raw, (bytes, bytearray)) or not raw:
+        return None
+    try:
+        import hmac
+        digest, path = _grok_answer_note(bytes(raw))
+        doc = json.loads(path.read_text())
+        at, answer, seal = doc.get("at"), doc.get("answer"), doc.get("seal")
+        if not (isinstance(at, str) and isinstance(answer, str) and isinstance(seal, str)):
+            return None
+        if not hmac.compare_digest(seal, _grok_answer_seal(key, digest, at, answer)):
+            return None                       # not written by a holder of the key: no note
+        if not 0 <= time.time() - float(at) <= GROK_ANSWER_TTL_SEC:
+            return None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    try:
+        path.unlink()                         # an answer is repeated once
+    except OSError:
+        pass
+    return answer
+
+
+def grok_answer_mark(raw, cfg, answer: str) -> None:
+    """Leave this process's answer for the other registration's process. Bookkeeping: never fails the answer."""
+    key = str((cfg or {}).get("api_key") or "")
+    if HARNESS != "grok" or not key or not isinstance(raw, (bytes, bytearray)) or not raw:
+        return
+    try:
+        digest, path = _grok_answer_note(bytes(raw))
+        d = path.parent
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
+        now = time.time()
+        for old in d.glob("*.json"):
+            try:
+                if now - old.stat().st_mtime > GROK_ANSWER_TTL_SEC:
+                    old.unlink()
+            except OSError:
+                pass
+        at = repr(now)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"at": at, "answer": str(answer), "seal": _grok_answer_seal(key, digest, at, str(answer))}, f)
+    except (OSError, ValueError):
+        pass
+
+
+def grok_answer_capture():
+    """From here on, what this process prints is also kept, so the answer it gives can be left for the other
+    registration's process. Returns the buffer."""
+    import io
+    kept, real = io.StringIO(), sys.stdout
+
+    class _Both:
+        def write(self, s):
+            kept.write(s)
+            return real.write(s)
+
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+    sys.stdout = _Both()
+    return kept
 
 
 # Set once in main() from the payload, before any path is resolved.
@@ -2396,6 +2510,7 @@ def main() -> None:
         data = grok_normalize(data)
     cfg = load_config()
     client = make_client(cfg)
+    answer = None   # set for a licensed Grok below: what this process prints, kept for the other registration's process
     event = _EVENTS.get(str(data.get("hook_event_name") or "").lower(), "")
     # One gate per event (20 Nov 2026, moved here 20 Nov 2026 after 0.1.36 shipped it BELOW the dispatch, where
     # on_pre_tool_use had already answered and exited: seanair run GEN-T9D0.77 recorded one ls twice). The check must
@@ -2414,6 +2529,14 @@ def main() -> None:
             sys.exit(0)
         if event == "PreToolUse" and grok_cut_short(data):
             decide("deny", "xchk: Grok cut this call's input short before the gate saw it, so the gate cannot read all of what would run; refusing (failing closed)")
+        # One answer per Grok event (30 Nov 2026; see GROK_ANSWER_TTL_SEC): the other registration's process has
+        # already handled this very event, so its answer is repeated and nothing is asked or recorded again.
+        prior = grok_answered(raw, cfg)
+        if prior is not None:
+            if event == "PreToolUse":
+                sys.stdout.write(prior)
+            sys.exit(0)
+        answer = grok_answer_capture()
     try:
         if event == "SessionStart":
             on_session_start(data, cfg, client)
@@ -2425,7 +2548,11 @@ def main() -> None:
             on_session_end(data, client)
         elif event == "PermissionRequest":
             on_permission_request(data)
-    except SystemExit:
+        if answer is not None:
+            grok_answer_mark(raw, cfg, answer.getvalue())
+    except SystemExit as e:
+        if answer is not None and e.code in (0, None):
+            grok_answer_mark(raw, cfg, answer.getvalue())   # decide() answers by printing and leaving with 0
         raise
     except Exception as e:  # never crash the harness; honor fail-closed for gated tools
         if event == "PreToolUse" and cfg.get("fail_closed"):
