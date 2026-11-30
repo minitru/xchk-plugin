@@ -121,7 +121,7 @@ def _record(auth_ref, tool, intent, client=None, params_hash=None, run_ref=None)
 
 # 0.1.38 (21 Nov 2026): the session bridge's write rail at Stop (on_stop_inbox). The line below stays bare: the
 # release scripts read the version from it with a closing-quote-at-end-of-line pattern (22 Nov 2026).
-PLUGIN_VERSION = "0.1.45"
+PLUGIN_VERSION = "0.1.46"
 # 16 Nov 2026: was 512 KiB, and a payload cut at the cap failed to parse and exited 0, so a Write or a heredoc over
 # 512 KiB ran with no decision at all (payload_mutation_bench.py). The cap stays as a bound on memory; a payload
 # that reaches it is refused unread in main(), never parsed short.
@@ -575,7 +575,7 @@ def hold_payload(tool_name: str, tool_input: dict, decoded: str = "") -> str:
 # Wire name -> display name. The wire name keys the install slot, so a harness
 # missing here would silently share Claude's slot; resolve_harness() defaults
 # conservatively and the label is cosmetic.
-HARNESS_LABELS = {"claude": "Claude Code", "cursor": "Cursor", "codex": "Codex", "antigravity": "Antigravity"}
+HARNESS_LABELS = {"claude": "Claude Code", "cursor": "Cursor", "codex": "Codex", "antigravity": "Antigravity", "grok": "Grok"}
 
 # ANTIGRAVITY DIALECT (13 Sep 2026). Google's Antigravity (IDE + agy CLI) runs hooks from
 # ~/.gemini/config/hooks.json with its OWN payload: {toolCall:{name,args}, conversationId,
@@ -618,6 +618,60 @@ def antigravity_normalize(data: dict, event_arg: str) -> dict:
         out["cwd"] = ws[0]
     return out
 
+# GROK IS GROK (30 Nov 2026). xAI's Grok Build CLI reads ~/.claude/settings.json and runs the hooks it finds there, so
+# on a machine fitted for Claude Code every Grok session calls this gate through Claude Code's registration. The gate
+# took the call for Claude Code's: Grok's steps went on the Claude Code plate, and its terminal, named
+# `run_terminal_command`, missed TOOL_MAP, so the command screen never ran. Seen on Sean's Mac that day (Grok 1.0.92,
+# gate 0.1.45): Grok removed a folder in the home directory unasked, where the same command typed to Claude Code was
+# held for the owner. Sean: "why does grok land on claude's plate? that makes no sense".
+# The rule: a call from Grok is the harness `grok`, whichever file registered the hook. It has its own credential
+# (~/.xchk/grok.json) and run state, like every other harness, and never borrows Claude Code's. With no Grok licence
+# on the machine there is nobody to answer for it, so every tool call is refused (main), and nothing is recorded.
+# With one, the table below reads Grok's tool names as the ones the rest of this file screens; a name absent here
+# keeps its own and the catch-all gates it. The payload is otherwise Claude-shaped (it carries tool_name, tool_input
+# and session_id beside Grok's own keys). The installer that fits Grok its licence is the Grok adapter; conflicts row 45.
+GROK_TOOLS = {
+    "run_terminal_command": "Bash", "write": "Write", "search_replace": "Edit", "hashline_edit": "Edit",
+    "read_file": "Read", "spawn_subagent": "Agent", "list_dir": "LS", "grep": "Grep",
+}
+
+
+def is_grok(data) -> bool:
+    """True when Grok's hook runner started this process. Its runner sets GROK_HOOK_EVENT on every hook and a hook's
+    own configuration cannot set or drop it (a reserved name); the payload's own keys are the second witness."""
+    if os.environ.get("GROK_HOOK_EVENT"):
+        return True
+    return isinstance(data, dict) and "hookEventName" in data and "workspaceRoot" in data
+
+
+def grok_normalize(data):
+    """Grok's payload with its tool names and file key as the rest of the gate reads them. Never raises; the caller's
+    payload is not changed. The one home of the translation: the outcome hook asks here."""
+    if not isinstance(data, dict):
+        return data
+    out = dict(data)
+    if not out.get("session_id") and data.get("sessionId"):
+        out["session_id"] = str(data.get("sessionId"))
+    name = str(data.get("tool_name") or data.get("toolName") or "")
+    if name:
+        out["tool_name"] = GROK_TOOLS.get(name, name)
+    ti = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else data.get("toolInput")
+    if isinstance(ti, dict):
+        ti = dict(ti)
+        if not ti.get("file_path"):
+            path = next((ti[k] for k in ("target_file", "path") if isinstance(ti.get(k), str) and ti.get(k)), None)
+            if path:
+                ti["file_path"] = path   # Grok's read_file names its file `target_file`
+        out["tool_input"] = ti
+    return out
+
+
+def grok_cut_short(data) -> bool:
+    """Grok cuts a tool input over 128 KiB and says so (toolInputTruncated). A cut string hides its end, so a screen
+    of it screens only the opening; such a call is refused."""
+    return bool(HARNESS == "grok" and isinstance(data, dict) and data.get("toolInputTruncated") is True)
+
+
 # Set once in main() from the payload, before any path is resolved.
 HARNESS = "claude"
 HARNESS_LABEL = "Claude Code"
@@ -635,6 +689,8 @@ def resolve_harness(data: dict) -> str:
     env = (os.environ.get("XCHK_HARNESS") or "").strip().lower()
     if env:
         return env
+    if is_grok(data):
+        return "grok"   # Grok running a hook another harness registered is still Grok (30 Nov 2026)
     if data.get("cursor_version"):
         return "cursor"
     if isinstance(data.get("toolCall"), dict) or data.get("conversationId"):
@@ -2336,6 +2392,8 @@ def main() -> None:
         # the event rides argv (`--event PreToolUse`): Antigravity's JSON does not name it
         ev_arg = next((sys.argv[i + 1] for i, a in enumerate(sys.argv[:-1]) if a == "--event"), "")
         data = antigravity_normalize(data, ev_arg)
+    if HARNESS == "grok":
+        data = grok_normalize(data)
     cfg = load_config()
     client = make_client(cfg)
     event = _EVENTS.get(str(data.get("hook_event_name") or "").lower(), "")
@@ -2344,6 +2402,18 @@ def main() -> None:
     # come before any handler runs; the standalone copy answers this event.
     if plugin_head_should_step_aside(__file__, resolve_harness(data)):
         sys.exit(0)
+    if HARNESS == "grok":
+        if not client.configured:
+            # NO GROK LICENCE HERE (30 Nov 2026): Grok reached this gate through another harness's registration and
+            # has no credential of its own. A harness does not run under another's plate, and there is no owner to
+            # ask, so every tool call is refused: the ungated ones too, since nothing answers for this harness. The
+            # other events do nothing, so no step, run or install is put on anyone's record. The reason is shown to
+            # the agent and names no switch.
+            if event == "PreToolUse":
+                decide("deny", "xchk: Grok has no xChk licence on this machine, and it does not run under Claude Code's; refusing. The machine's owner can fit Grok a licence of its own.")
+            sys.exit(0)
+        if event == "PreToolUse" and grok_cut_short(data):
+            decide("deny", "xchk: Grok cut this call's input short before the gate saw it, so the gate cannot read all of what would run; refusing (failing closed)")
     try:
         if event == "SessionStart":
             on_session_start(data, cfg, client)

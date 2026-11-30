@@ -97,6 +97,13 @@ def main() -> None:
             return
         session_id = str(data.get("session_id") or data.get("conversation_id") or data.get("conversationId") or "")
         gate.apply_harness(gate.resolve_harness(data), session_id)
+        # Grok (30 Nov 2026): the outcome is filed under the name the decision was filed under, so the gate's own
+        # translation is asked. getattr: beside a gate that predates it, as it was.
+        grok_normalize = getattr(gate, "grok_normalize", None)
+        if grok_normalize and gate.HARNESS == "grok":
+            data = grok_normalize(data)
+            tool_name = str(data.get("tool_name") or tool_name)
+            tool_input = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else tool_input
         cfg = gate.load_config()
         client = gate.make_client(cfg)
         if not getattr(client, "configured", False):
