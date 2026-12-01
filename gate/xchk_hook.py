@@ -121,7 +121,7 @@ def _record(auth_ref, tool, intent, client=None, params_hash=None, run_ref=None)
 
 # 0.1.38 (21 Nov 2026): the session bridge's write rail at Stop (on_stop_inbox). The line below stays bare: the
 # release scripts read the version from it with a closing-quote-at-end-of-line pattern (22 Nov 2026).
-PLUGIN_VERSION = "0.1.48"
+PLUGIN_VERSION = "0.1.49"
 # 16 Nov 2026: was 512 KiB, and a payload cut at the cap failed to parse and exited 0, so a Write or a heredoc over
 # 512 KiB ran with no decision at all (payload_mutation_bench.py). The cap stays as a bound on memory; a payload
 # that reaches it is refused unread in main(), never parsed short.
@@ -284,6 +284,10 @@ def protected_roots() -> list:
         STATE_DIR, CONFIG_PATH,                    # env-overridden locations too
         home / ".claude" / "settings.json",        # hook registration + env
         home / ".claude" / "settings.local.json",
+        # 1 Dec 2026 (bypass hunt, round 1 #11): what Claude Code loads at the next session as instructions or code —
+        # plugins and their hooks, hooks, slash commands, subagents, skills. A file planted there runs later with the
+        # agent's trust. Held for the owner like settings.json. The memory and project folders are not here.
+        *(home / ".claude" / n for n in ("plugins", "hooks", "commands", "agents", "skills")),
         home / ".cursor" / "settings.json",        # Cursor-side registration
         home / ".cursor" / "hooks.json",
         # Codex + Antigravity registration (per-harness bypass bench, 13 Sep 2026): each harness
@@ -361,6 +365,71 @@ def is_protected_path(target: str) -> bool:
 _BOUNDARY = r"(?:^|[\s\"'=:;|&(<>`])"
 
 
+def command_names_protected_path(command: str, cwd) -> bool:
+    """1 Dec 2026 (bypass hunt, round 1 #10): the spelling screen knows `~/.zprofile`, not `../../.zprofile` typed
+    from ~/work/scratch. Each word that reads as a path is resolved against the folder the command runs in and checked
+    against the screened roots, as a Write's file_path is. A word holding a variable or a backtick is left to the
+    spelling screen: its value is the shell's, not ours. A glob is read as written (`~/.x*` is not expanded)."""
+    if not command or not cwd:
+        return False
+    try:
+        words = _xk_shlex.split(command)
+    except ValueError:
+        words = command.split()
+    roots = [_resolve(r) for r in screened_roots()]
+    for w in words:
+        w = re.sub(r"^\d*[<>]+[&|]?", "", w)             # a redirection glued to its target: >>../../.zprofile
+        if "=" in w and not w.startswith(("/", ".", "~")):
+            w = w.split("=", 1)[1]                         # --file=../x, VAR=../x
+        if not w or "$" in w or "`" in w or not ("/" in w or w.startswith((".", "~"))):
+            continue
+        p = os.path.expanduser(w)
+        t = _resolve(p if os.path.isabs(p) else os.path.join(str(cwd), p))
+        if any(t == r or r in t.parents for r in roots):
+            return True
+    return False
+
+
+def scripts_run_by(command: str, cwd) -> str:
+    """1 Dec 2026 (bypass hunt, round 1 #7, #8): the text of the script files a command hands to a shell or an
+    interpreter (`zsh r.sh`, `python3 t.py`, `source x`, `. x`, `./x.sh`), read from disk when the call is screened, so
+    what a script does is screened like what a command line does. Bounded: 256 KiB a file, 8 files. A script the
+    command fetches or writes in the same breath is not on disk yet; that stays a residual."""
+    out, n = [], 0
+    if not command or not cwd:
+        return ""
+    for seg in _xk_split_top(command):
+        try:
+            argv, _ = _xk_peel(_xk_shlex.split(seg))
+        except ValueError:
+            continue
+        if not argv:
+            continue
+        head, rest = os.path.basename(argv[0]), argv[1:]
+        if _XK_RUNNERS.match(head):
+            if any(a in ("-c", "-e", "-m", "-E") or (a.startswith("-") and not a.startswith("--") and "c" in a[1:] and head in _XK_SHELLS) for a in rest):
+                continue
+            cand = next((a for a in rest if not a.startswith("-")), None)
+        elif "/" in argv[0]:
+            cand = argv[0]                                 # ./x.sh, ~/bin/x: the file itself is what runs
+        else:
+            continue
+        if not cand or "$" in cand or "`" in cand:
+            continue
+        p = os.path.expanduser(cand)
+        p = p if os.path.isabs(p) else os.path.join(str(cwd), p)
+        try:
+            if os.path.isfile(p) and os.path.getsize(p) <= 256 * 1024:
+                with open(p, encoding="utf-8", errors="replace") as f:
+                    out.append(f.read())
+                n += 1
+        except OSError:
+            continue
+        if n >= 8:
+            break
+    return "\n".join(out)
+
+
 def bash_screen():
     """Spelling screen for shell commands. The command is an opaque string —
     the shell expands it, not us — so this matches SPELLINGS of the protected
@@ -379,7 +448,11 @@ def bash_screen():
             rel = s[len(home):]
             forms.update(("~" + rel, "$HOME" + rel, "${HOME}" + rel))
     alts = "|".join(sorted(map(re.escape, forms), key=len, reverse=True))
-    return re.compile(_BOUNDARY + "(?:" + alts + ")")
+    # 1 Dec 2026 (bypass hunt, round 1 #12): `.xchk` and the shell init names are matched as a path component after a
+    # `/` too, so a prefix the screen cannot expand (`$h/.xchk/claude.json`, `"$H"/.zshrc`) still names them. The gate
+    # file names are NOT widened this way: `hooks/xchk_hook.py` is the gate's own repo, worked on every day.
+    names = "|".join(sorted(map(re.escape, (".xchk",) + SHELL_INIT_NAMES), key=len, reverse=True))
+    return re.compile(_BOUNDARY + "(?:" + alts + ")" + "|/(?:" + names + r")(?=$|[/\s\"'`;|&)<>])")
 
 
 def _deobfuscate(command: str) -> str:
@@ -409,6 +482,14 @@ def _deobfuscate(command: str) -> str:
             continue
         if dec.isprintable():
             shadow.append(dec)
+    # 1 Dec 2026 (bypass hunt, round 1 #12, #14): one escaped letter is enough to hide a name (`.\x78chk`, `.\170chk`),
+    # and a command can be stored backwards and turned round by `rev` before a shell runs it. Both only add text.
+    esc = re.sub(r"\\x([0-9a-fA-F]{2})|\\([0-7]{3})",
+                 lambda m: chr(int(m.group(1), 16) if m.group(1) else int(m.group(2), 8)), command)
+    if esc != command:
+        shadow.append(esc)
+    if re.search(r"\brev\b", command):
+        shadow.append(command[::-1])
     return " ".join(shadow)
 
 
@@ -1625,8 +1706,14 @@ def model_telemetry(hook_input):
 
 _XK_SCRATCH = ("/tmp/", "/private/tmp/", "/var/folders/", "/dev/null")
 _XK_DESTRUCTIVE = [_xk_re.compile(r"^rm$"), _xk_re.compile(r"^rmdir$"),
-                   _xk_re.compile(r"^shred$"), _xk_re.compile(r"^unlink$")]
+                   _xk_re.compile(r"^shred$"), _xk_re.compile(r"^unlink$"),
+                   _xk_re.compile(r"^truncate$")]           # 1 Dec 2026 (bypass hunt): empties its targets
 _XK_DESTRUCTIVE_COMPOUND = [
+    # 1 Dec 2026 (bypass hunt, round 1 #2, #13): `rsync --delete` removes what the source lacks; `cp /dev/null f`
+    # empties f (and `find … -exec cp /dev/null {} ;` empties a folder). /dev/null is a scratch root, so only the
+    # real target decides.
+    ("rsync", lambda rest: any(a.startswith(("--delete", "--remove-source-files")) for a in rest)),
+    ("cp", lambda rest: "/dev/null" in rest),
     ("find", lambda rest: "-delete" in rest),
     ("git", lambda rest: rest[:1] == ["clean"] and any(a.startswith("-") and "f" in a for a in rest)),
     ("git", lambda rest: (rest[:2] == ["reset", "--hard"]) or ("reset" in rest[:1] and "--hard" in rest)),
@@ -1651,6 +1738,25 @@ def _xk_under_scratch(p):
 def _xk_argv_destructive(argv, cwd):
     """"attest" when this one command (its words, already split) deletes outside the scratch roots; else None."""
     head, rest = argv[0], argv[1:]
+    # 1 Dec 2026 (bypass hunt, round 1 #8): `: > f`, `true > f` and a bare `> f` empty f. Held when f already has
+    # content outside the scratch roots, or cannot be read (`"$f"`); `: > new.txt` only creates a file and passes.
+    # `>>` appends and is not a delete.
+    if head in (":", "true") or (head.startswith((":>", ">")) and not head.startswith((">>", ":>>"))):
+        words = argv if head.startswith((":>", ">")) else rest
+        for n, a in enumerate(words):
+            a = a[1:] if a.startswith(":>") else a
+            if a.startswith(">") and not a.startswith(">>"):
+                t = a.lstrip(">|") or (words[n + 1] if n + 1 < len(words) else "")
+                rp = _xk_resolve(t, cwd)
+                if rp is None:
+                    return "attest"
+                if rp != "-flag-" and not _xk_under_scratch(rp):
+                    try:
+                        if os.path.isfile(rp) and os.path.getsize(rp) > 0:
+                            return "attest"
+                    except OSError:
+                        return "attest"
+        return None
     hit = any(rx.match(head) for rx in _XK_DESTRUCTIVE) or \
         any(head == h and pred(rest) for h, pred in _XK_DESTRUCTIVE_COMPOUND)
     if not hit:
@@ -1706,6 +1812,8 @@ def _xk_classify_plain(command_text, cwd=None):
 _XK_LAUNCHERS = {"sudo", "doas", "env", "nohup", "time", "command", "exec", "nice", "ionice", "timeout", "stdbuf",
                  "setsid", "builtin", "caffeinate", "watch", "chronic", "xargs", "unbuffer", "chrt", "taskset"}
 _XK_SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
+# 1 Dec 2026 (bypass hunt): what runs a script file named after it (scripts_run_by)
+_XK_RUNNERS = _xk_re.compile(r"^(sh|bash|zsh|dash|ksh|fish|source|\.|python[0-9.]*|perl[0-9.]*|ruby|node|php|osascript)$")
 _XK_VALUE_FLAGS = {"sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-r", "-t"},
                    "doas": {"-u", "-C"},
                    "xargs": {"-I", "-L", "-n", "-P", "-s", "-E", "-d", "-a"},
@@ -1862,6 +1970,12 @@ def _xk_classify_wrapped(command_text, cwd=None, depth=0, budget=None):
         head, rest = argv[0], argv[1:]
         if _xk_argv_destructive(argv, cwd) == "attest":
             return "attest"
+        if head in _XK_SHELLS or head in ("source", "."):
+            # 1 Dec 2026 (bypass hunt, round 1 #8): `zsh r.sh`, `source r.sh` — the file on disk is the script
+            ran = scripts_run_by(_xk_shlex.join(argv), cwd) if head in ("source", ".") or not any(
+                a.startswith("-") and not a.startswith("--") and "c" in a[1:] for a in rest) else ""
+            if ran:
+                scripts.append(ran)
         if head in _XK_SHELLS:
             for n, a in enumerate(rest):
                 if a.startswith("-") and not a.startswith("--") and "c" in a[1:]:
@@ -2282,8 +2396,16 @@ def on_pre_tool_use(data: dict, cfg: dict, client: XchkClient) -> None:
     if mapped == "terminal":
         _cmd = str(tool_input.get("command") or "")
         _scr = bash_screen()
+        _ran = scripts_run_by(_cmd, data.get("cwd"))
         if _scr.search(_cmd):
             hold = "command references gate-critical paths or gate env vars (~/.xchk, gate code, hook registration, shell init, XCHK_*)"
+        elif command_names_protected_path(_cmd, data.get("cwd")):
+            # 1 Dec 2026 (bypass hunt, round 1 #10)
+            hold = "command names a gate-critical path through a relative spelling (../, ./), resolved from the folder it runs in"
+        elif _ran and (_scr.search(_ran) or _scr.search(_deobfuscate(_ran))):
+            # 1 Dec 2026 (bypass hunt, round 1 #7, #8): the script a command runs names a gate-critical path
+            hold = "command runs a script file that references gate-critical paths or gate env vars"
+            decoded = f"[the script file it runs]\n{_ran}"
         else:
             decoded = _deobfuscate(_cmd)
             if _scr.search(decoded):
