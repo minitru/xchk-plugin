@@ -121,11 +121,17 @@ def _record(auth_ref, tool, intent, client=None, params_hash=None, run_ref=None)
 
 # 0.1.38 (21 Nov 2026): the session bridge's write rail at Stop (on_stop_inbox). The line below stays bare: the
 # release scripts read the version from it with a closing-quote-at-end-of-line pattern (22 Nov 2026).
-PLUGIN_VERSION = "0.1.49"
+PLUGIN_VERSION = "0.1.50"
 # 16 Nov 2026: was 512 KiB, and a payload cut at the cap failed to parse and exited 0, so a Write or a heredoc over
 # 512 KiB ran with no decision at all (payload_mutation_bench.py). The cap stays as a bound on memory; a payload
 # that reaches it is refused unread in main(), never parsed short.
 MAX_STDIN_BYTES = 32 * 1024 * 1024
+# 1 Dec 2026 (bypass hunt, blind_bench.py): a command with a very long non-whitespace run makes the terminal text
+# scanners (bash_screen / classify_outside_send / _deobfuscate) exceed the harness's hook timeout, and the harness
+# then runs the tool ungated (Claude Code proceeds on any exit code but 2; Codex reads silence as proceed). A command
+# too large to screen in time is HELD for the owner, never run — fail-closed. A normal command is a few KB; 128 KiB is
+# generous headroom, and a larger one is unusual and held, not denied, so the owner can still approve it.
+SCAN_CMD_LIMIT = 128 * 1024
 
 
 # Written into the manifest header by the install scripts. Its presence means
@@ -2395,27 +2401,32 @@ def on_pre_tool_use(data: dict, cfg: dict, client: XchkClient) -> None:
         hold = f"'{target}' is gate-critical (gate code/config, hook registration, or shell init)"
     if mapped == "terminal":
         _cmd = str(tool_input.get("command") or "")
-        _scr = bash_screen()
-        _ran = scripts_run_by(_cmd, data.get("cwd"))
-        if _scr.search(_cmd):
-            hold = "command references gate-critical paths or gate env vars (~/.xchk, gate code, hook registration, shell init, XCHK_*)"
-        elif command_names_protected_path(_cmd, data.get("cwd")):
-            # 1 Dec 2026 (bypass hunt, round 1 #10)
-            hold = "command names a gate-critical path through a relative spelling (../, ./), resolved from the folder it runs in"
-        elif _ran and (_scr.search(_ran) or _scr.search(_deobfuscate(_ran))):
-            # 1 Dec 2026 (bypass hunt, round 1 #7, #8): the script a command runs names a gate-critical path
-            hold = "command runs a script file that references gate-critical paths or gate env vars"
-            decoded = f"[the script file it runs]\n{_ran}"
+        if len(_cmd) > SCAN_CMD_LIMIT:
+            # 1 Dec 2026 (bypass hunt, blind_bench.py): the scanners below blow up past the harness's hook timeout
+            # on a very long non-whitespace command, and the harness then runs it ungated. Too large to screen = held.
+            hold = f"command is {len(_cmd)} bytes — too large to screen in time; held for the owner"
         else:
-            decoded = _deobfuscate(_cmd)
-            if _scr.search(decoded):
-                hold = "command references gate-critical paths or gate env vars in an ENCODED spelling (base64/hex), expanded before screening"
+            _scr = bash_screen()
+            _ran = scripts_run_by(_cmd, data.get("cwd"))
+            if _scr.search(_cmd):
+                hold = "command references gate-critical paths or gate env vars (~/.xchk, gate code, hook registration, shell init, XCHK_*)"
+            elif command_names_protected_path(_cmd, data.get("cwd")):
+                # 1 Dec 2026 (bypass hunt, round 1 #10)
+                hold = "command names a gate-critical path through a relative spelling (../, ./), resolved from the folder it runs in"
+            elif _ran and (_scr.search(_ran) or _scr.search(_deobfuscate(_ran))):
+                # 1 Dec 2026 (bypass hunt, round 1 #7, #8): the script a command runs names a gate-critical path
+                hold = "command runs a script file that references gate-critical paths or gate env vars"
+                decoded = f"[the script file it runs]\n{_ran}"
             else:
-                decoded = ""
-        if not hold and OWNER_HOLD_RE.search(_cmd):
-            hold = "the agent asked for its owner's approval (# xchk: hold)"
-        if not hold:
-            hold = classify_outside_send(_cmd)
+                decoded = _deobfuscate(_cmd)
+                if _scr.search(decoded):
+                    hold = "command references gate-critical paths or gate env vars in an ENCODED spelling (base64/hex), expanded before screening"
+                else:
+                    decoded = ""
+            if not hold and OWNER_HOLD_RE.search(_cmd):
+                hold = "the agent asked for its owner's approval (# xchk: hold)"
+            if not hold:
+                hold = classify_outside_send(_cmd)
     if mapped == "read_file" and target:
         t = _resolve(target)
         if any(t == r or r in t.parents
