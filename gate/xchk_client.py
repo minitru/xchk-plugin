@@ -483,6 +483,13 @@ class XchkClient:
             body["grantMask"] = grant_mask
         if revoke_on:
             body["revokeOn"] = list(revoke_on)
+        # 1 Dec 2026 (Sean, of a run drawn apart from the message that started it: "do it"): a run opened inside an
+        # errand names the errand. The machine's manager puts the errand's id in the child's environment
+        # (xchk_errand.py, ERRAND_ENV); until today nothing sent it on, so no run on either registry carried its
+        # request. Only a 24-hex id is sent, and the registry links it only when that command belongs to this plate.
+        errand = str(os.environ.get("XCHK_ERRAND") or "").strip()
+        if len(errand) == 24 and all(ch in "0123456789abcdefABCDEF" for ch in errand):
+            body["commandId"] = errand
         status, data = self.request("POST", "/api/agents/runs", body=body, timeout=20)
         if status in (200, 201) and isinstance(data, dict) and data.get("runTicket"):
             return data
