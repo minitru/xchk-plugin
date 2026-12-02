@@ -121,7 +121,7 @@ def _record(auth_ref, tool, intent, client=None, params_hash=None, run_ref=None)
 
 # 0.1.38 (21 Nov 2026): the session bridge's write rail at Stop (on_stop_inbox). The line below stays bare: the
 # release scripts read the version from it with a closing-quote-at-end-of-line pattern (22 Nov 2026).
-PLUGIN_VERSION = "0.1.52"
+PLUGIN_VERSION = "0.1.53"
 # 16 Nov 2026: was 512 KiB, and a payload cut at the cap failed to parse and exited 0, so a Write or a heredoc over
 # 512 KiB ran with no decision at all (payload_mutation_bench.py). The cap stays as a bound on memory; a payload
 # that reaches it is refused unread in main(), never parsed short.
@@ -1196,7 +1196,62 @@ def controlling_tty() -> str | None:
     return None
 
 
+# ONE SESSION, ONE RUN (2 Dec 2026; Sean, of one message to Grok shown with runs 30 and 31: "looks like the double
+# count"). Grok fires SessionStart and UserPromptSubmit together, and the gate and its prompt hook are two processes:
+# each looked for the session's run, found none, and opened one, about half a second apart, so every Grok session
+# had two runs on the registry and one of them never ended. Opening a run is now one at a time per session: the
+# process that waits finds the run the other opened and uses it. The lock is a file beside the run's own and is held
+# only while a run is opened. A machine with no file locks (or a lock nobody releases within RUN_LOCK_WAIT_SEC) opens
+# the run as before: at worst the old double run, never a refusal and never a session with no run.
+RUN_LOCK_WAIT_SEC = 12
+
+
+class _run_lock:
+    """Exclusive, per session, across processes. Best effort: `held` says whether it was taken."""
+
+    def __init__(self, session_id: str):
+        self.path = state_path(session_id).with_suffix(".lock") if session_id else None
+        self.fh = None
+        self.held = False
+
+    def __enter__(self):
+        if not self.path:
+            return self
+        try:
+            import fcntl
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            self.fh = open(os.open(self.path, os.O_WRONLY | os.O_CREAT, 0o600), "w")
+            deadline = time.time() + RUN_LOCK_WAIT_SEC
+            while True:
+                try:
+                    fcntl.flock(self.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.held = True
+                    break
+                except OSError:
+                    if time.time() >= deadline:
+                        break
+                    time.sleep(0.05)
+        except Exception:                        # noqa: BLE001 - no lock on this machine: open the run as before
+            self.held = False
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            if self.fh:
+                self.fh.close()                  # closing releases the lock
+        except Exception:                        # noqa: BLE001
+            pass
+        return False
+
+
 def dispatch(client: XchkClient, session_id: str) -> dict | None:
+    """Open this session's run, or return the one another process opened while this one waited."""
+    with _run_lock(session_id):
+        run = load_run(session_id)
+        return run if run else _dispatch_new(client, session_id)
+
+
+def _dispatch_new(client: XchkClient, session_id: str) -> dict | None:
     # Routed work declares its assignment at dispatch (console "working on"
     # line); set by the start command's environment, absent otherwise.
     task_label = (os.environ.get("XCHK_TASK_LABEL") or "").strip() or None
