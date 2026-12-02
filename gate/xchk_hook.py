@@ -121,7 +121,7 @@ def _record(auth_ref, tool, intent, client=None, params_hash=None, run_ref=None)
 
 # 0.1.38 (21 Nov 2026): the session bridge's write rail at Stop (on_stop_inbox). The line below stays bare: the
 # release scripts read the version from it with a closing-quote-at-end-of-line pattern (22 Nov 2026).
-PLUGIN_VERSION = "0.1.51"
+PLUGIN_VERSION = "0.1.52"
 # 16 Nov 2026: was 512 KiB, and a payload cut at the cap failed to parse and exited 0, so a Write or a heredoc over
 # 512 KiB ran with no decision at all (payload_mutation_bench.py). The cap stays as a bound on memory; a payload
 # that reaches it is refused unread in main(), never parsed short.
@@ -2819,10 +2819,40 @@ def inbox_file_notes(text: str, cfg: dict) -> str:
     return ("\n\n" + "\n".join(notes)) if notes else ""
 
 
+# A GROK SESSION TAKES THE THREAD'S MESSAGES TOO (2 Dec 2026; Sean, of a message typed in the chat that never reached
+# his open Grok terminal: "this isn't showing in the terminal", then "we have the silent loop for grok as well right?").
+# Grok's Stop hook is Claude Code's: a {"decision": "block", "reason": ...} on stdout keeps the agent working with the
+# reason as what came next (its hooks guide, "Stop Decision Control"). So the same rail serves it, message, heartbeat
+# and the owner's "keep listening" loop alike. One thing differs: how long the hook may wait is what GROK's own
+# registration allows (its installer writes it), not Claude Code's hooks.json. A registration from before this release
+# gives Stop 10 seconds; under GROK_STOP_MIN_SEC the rail stays OFF for Grok, because a poll that short would have the
+# model answer a heartbeat every few seconds for as long as someone watched the thread. Re-running Grok's installer
+# registers the long timeout and turns the rail on.
+GROK_STOP_MIN_SEC = 60
+
+
+def grok_stop_wait() -> int:
+    """The longest inbox wait a Grok Stop hook may ask for: its registered Stop timeout minus the margin; 0 when the
+    registration cannot be read or is the short one."""
+    for home in grok_homes():
+        try:
+            reg = json.loads((home / "hooks" / "xchk.json").read_text())
+            groups = (reg.get("hooks") or {}).get("Stop") or []
+            limits = [h.get("timeout") for g in groups if isinstance(g, dict) for h in (g.get("hooks") or []) if isinstance(h, dict)]
+            limit = max((t for t in limits if isinstance(t, (int, float)) and not isinstance(t, bool)), default=0)
+        except Exception:                        # noqa: BLE001 - unreadable: the rail stays off
+            continue
+        if limit >= GROK_STOP_MIN_SEC:
+            return int(limit) - INBOX_POLL_MARGIN_SEC
+    return 0
+
+
 def on_stop_inbox(data: dict, cfg: dict, client: XchkClient, run: dict | None) -> None:
-    if HARNESS != "claude":
+    if HARNESS not in ("claude", "grok"):
         return
     wait = inbox_poll_sec(cfg)
+    if HARNESS == "grok":
+        wait = min(wait, grok_stop_wait())
     if wait <= 0 or not client.configured or not run or not run.get("plate"):
         return                                   # the rail is off here, or this session has no plate: the turn ends
     sid = str(data.get("session_id") or "")
