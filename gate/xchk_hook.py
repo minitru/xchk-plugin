@@ -121,7 +121,7 @@ def _record(auth_ref, tool, intent, client=None, params_hash=None, run_ref=None)
 
 # 0.1.38 (21 Nov 2026): the session bridge's write rail at Stop (on_stop_inbox). The line below stays bare: the
 # release scripts read the version from it with a closing-quote-at-end-of-line pattern (22 Nov 2026).
-PLUGIN_VERSION = "0.1.54"
+PLUGIN_VERSION = "0.1.55"
 # 16 Nov 2026: was 512 KiB, and a payload cut at the cap failed to parse and exited 0, so a Write or a heredoc over
 # 512 KiB ran with no decision at all (payload_mutation_bench.py). The cap stays as a bound on memory; a payload
 # that reaches it is refused unread in main(), never parsed short.
@@ -2902,9 +2902,38 @@ def grok_stop_wait() -> int:
     return 0
 
 
+# A ONE-SHOT RUN IS NOT HELD (3 Dec 2026). `claude -p` answers once and exits; nobody can continue it. Two things held
+# it open anyway, seen on Claude Code 2.1.333 and 2.1.334: the background waiter (the harness holds a headless run's
+# result until a background hook ends) and, while the owner had the plate's thread open, this rail's own wait and its
+# heartbeat, which also asked a one-shot run for one more line each window. So a run whose command line says print
+# mode (-p / --print) without a streaming input (--input-format stream-json, which the desktop app and the SDK use
+# for a session that goes on) ends its turn at Stop: no wait, no message, no heartbeat. A message sent to it stays in
+# the thread, delivered to nobody, which is true. A command line that cannot be read is a session that goes on. The
+# words of a prompt are in that command line too: one that holds a bare -p reads as one-shot and is not held, which
+# is the rail's safe state (rule 5). These two are the one home; the waiter asks them.
+def one_shot(args: str) -> bool:
+    toks = str(args or "").split()
+    if not any(t in ("-p", "--print") for t in toks[1:]):
+        return False
+    for i, t in enumerate(toks):
+        if t == "--input-format=stream-json" or (t == "--input-format" and toks[i + 1:i + 2] == ["stream-json"]):
+            return False
+    return True
+
+
+def parent_args(pid: int) -> str:
+    try:
+        import subprocess as _sp
+        return _sp.run(["/bin/ps", "-o", "args=", "-p", str(int(pid))], capture_output=True, text=True, timeout=5).stdout.strip()
+    except Exception:                            # noqa: BLE001 - unreadable: a session that goes on
+        return ""
+
+
 def on_stop_inbox(data: dict, cfg: dict, client: XchkClient, run: dict | None) -> None:
     if HARNESS not in ("claude", "grok"):
         return
+    if HARNESS == "claude" and one_shot(parent_args(os.getppid())):
+        return                                   # a one-shot run: the turn ends
     wait = inbox_poll_sec(cfg)
     if HARNESS == "grok":
         wait = min(wait, grok_stop_wait())

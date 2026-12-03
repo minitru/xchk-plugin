@@ -32,7 +32,7 @@ The rules, and why:
      said the harness kills a background hook at teardown. Claude Code 2.1.333 does not: it holds the run's result and
      its exit until the waiter ends, so every headless run on a machine that keeps listening never returned (seen with
      a one-word prompt, and with a run started over A2A whose caller got no reply). So when the parent's command line
-     says print mode (-p / --print) without a streaming input (--input-format stream-json, which the desktop app and
+     says print mode (-p / --print; the gate reads it, xchk_hook.one_shot) without a streaming input (--input-format stream-json, which the desktop app and
      the SDK use for a session that goes on), this exits 0 before it claims anything. A command line it cannot read
      is treated as a session that goes on: the waiter runs, as before. The words of a prompt are in that command
      line too; one that holds a bare -p reads as one-shot and that session gets no waiter, which is rule 3's silence.
@@ -125,26 +125,6 @@ def release(path: Path, pid: int) -> None:
             pass
 
 
-def one_shot(args: str) -> bool:
-    """rule 5a: True when a harness's command line says it answers once and exits. Pure, so the tests drive it."""
-    toks = str(args or "").split()
-    if not any(t in ("-p", "--print") for t in toks[1:]):
-        return False
-    for i, t in enumerate(toks):
-        if t == "--input-format=stream-json" or (t == "--input-format" and toks[i + 1:i + 2] == ["stream-json"]):
-            return False
-    return True
-
-
-def parent_args(pid: int) -> str:
-    """The parent's command line, or "" when it cannot be read (rule 5a: then the waiter runs)."""
-    try:
-        import subprocess
-        return subprocess.run(["/bin/ps", "-o", "args=", "-p", str(int(pid))], capture_output=True, text=True, timeout=5).stdout.strip()
-    except Exception:                                     # noqa: BLE001
-        return ""
-
-
 def wait_for_message(gate, client, cfg: dict, run: dict, sid: str, wait: int, *, parent: int, lock: Path, pid: int,
                      sleep=time.sleep, clock=time.time, getppid=os.getppid) -> str | None:
     """The words to wake the session with, or None when the waiter should end quietly. Pure of process exit, so it is
@@ -205,10 +185,10 @@ def main() -> int:
     sid = str(data.get("session_id") or "")
     if not sid:
         return 0
-    if one_shot(parent_args(os.getppid())):
-        return 0                                          # rule 5a
     try:
         import xchk_hook as gate   # the gate's own config, harness, client and run ticket
+        if gate.one_shot(gate.parent_args(os.getppid())):
+            return 0                                      # rule 5a: the gate's own reading of the command line
         step_aside = getattr(gate, "plugin_head_should_step_aside", None)
         if step_aside and step_aside(__file__, gate.resolve_harness(data)):
             return 0                                      # one gate per event: the standalone copy waits
