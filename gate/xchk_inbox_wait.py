@@ -27,8 +27,15 @@ The rules, and why:
   4. A REGISTRY THAT DOES NOT HOLD ENDS IT. The poll says mode=wait and the registry answers `listening: true` when it
      holds such a poll. An older registry answers at once without it; asking again would be a tight loop, so this stops.
   5. IT DIES WITH ITS SESSION. Each round it checks that its parent is still the process that started it; a waiter
-     whose harness is gone exits. Headless runs (claude -p, the SDK) are covered by the harness, which kills a
-     background hook at teardown. WAIT_LIFE_SEC is the last net.
+     whose harness is gone exits. WAIT_LIFE_SEC is the last net.
+  5a. A ONE-SHOT RUN HAS NO WAITER (3 Dec 2026). `claude -p` answers once and exits; nobody can continue it. This file
+     said the harness kills a background hook at teardown. Claude Code 2.1.333 does not: it holds the run's result and
+     its exit until the waiter ends, so every headless run on a machine that keeps listening never returned (seen with
+     a one-word prompt, and with a run started over A2A whose caller got no reply). So when the parent's command line
+     says print mode (-p / --print) without a streaming input (--input-format stream-json, which the desktop app and
+     the SDK use for a session that goes on), this exits 0 before it claims anything. A command line it cannot read
+     is treated as a session that goes on: the waiter runs, as before. The words of a prompt are in that command
+     line too; one that holds a bare -p reads as one-shot and that session gets no waiter, which is rule 3's silence.
   6. Claude Code only, off where the rail is off: the same switch as the Stop rail, inbox_poll_sec in
      ~/.xchk/claude.json (0 = off on this machine), read through the gate's own config, never the environment.
   7. A wake is not an approval. The words reach the model as the next thing said; every tool call it then makes goes
@@ -118,6 +125,26 @@ def release(path: Path, pid: int) -> None:
             pass
 
 
+def one_shot(args: str) -> bool:
+    """rule 5a: True when a harness's command line says it answers once and exits. Pure, so the tests drive it."""
+    toks = str(args or "").split()
+    if not any(t in ("-p", "--print") for t in toks[1:]):
+        return False
+    for i, t in enumerate(toks):
+        if t == "--input-format=stream-json" or (t == "--input-format" and toks[i + 1:i + 2] == ["stream-json"]):
+            return False
+    return True
+
+
+def parent_args(pid: int) -> str:
+    """The parent's command line, or "" when it cannot be read (rule 5a: then the waiter runs)."""
+    try:
+        import subprocess
+        return subprocess.run(["/bin/ps", "-o", "args=", "-p", str(int(pid))], capture_output=True, text=True, timeout=5).stdout.strip()
+    except Exception:                                     # noqa: BLE001
+        return ""
+
+
 def wait_for_message(gate, client, cfg: dict, run: dict, sid: str, wait: int, *, parent: int, lock: Path, pid: int,
                      sleep=time.sleep, clock=time.time, getppid=os.getppid) -> str | None:
     """The words to wake the session with, or None when the waiter should end quietly. Pure of process exit, so it is
@@ -178,6 +205,8 @@ def main() -> int:
     sid = str(data.get("session_id") or "")
     if not sid:
         return 0
+    if one_shot(parent_args(os.getppid())):
+        return 0                                          # rule 5a
     try:
         import xchk_hook as gate   # the gate's own config, harness, client and run ticket
         step_aside = getattr(gate, "plugin_head_should_step_aside", None)
