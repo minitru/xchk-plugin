@@ -155,6 +155,12 @@ def wait_for_message(gate, client, cfg: dict, run: dict, sid: str, wait: int, *,
             except Exception:                             # noqa: BLE001
                 st = 0
             if st == 200:
+                rec = getattr(gate, "record_inbox_delivery", None)   # 9 Dec 2026: the host's own entry for the delivery
+                if rec is not None:
+                    try:
+                        rec(_ack, client, run)
+                    except Exception:                     # noqa: BLE001 — a local record never withholds the words
+                        pass
                 who = str(msg.get("byEmail") or "the plate's thread")
                 notes = ""
                 try:

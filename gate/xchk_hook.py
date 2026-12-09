@@ -121,7 +121,7 @@ def _record(auth_ref, tool, intent, client=None, params_hash=None, run_ref=None)
 
 # 0.1.38 (21 Nov 2026): the session bridge's write rail at Stop (on_stop_inbox). The line below stays bare: the
 # release scripts read the version from it with a closing-quote-at-end-of-line pattern (22 Nov 2026).
-PLUGIN_VERSION = "0.1.55"
+PLUGIN_VERSION = "0.1.56"
 # 16 Nov 2026: was 512 KiB, and a payload cut at the cap failed to parse and exited 0, so a Write or a heredoc over
 # 512 KiB ran with no decision at all (payload_mutation_bench.py). The cap stays as a bound on memory; a payload
 # that reaches it is refused unread in main(), never parsed short.
@@ -2929,6 +2929,31 @@ def parent_args(pid: int) -> str:
         return ""
 
 
+def record_inbox_delivery(ack, client, run: dict | None) -> None:
+    """THE HOST IS A WITNESS TO THE DELIVERY (9 Dec 2026; docs/CONFLICTS.md row 118). The registry writes one ledger
+    record per acknowledged delivery and its reconciliation demands a local entry carrying that reference; no gate
+    wrote one, so every message typed to a session from the wall read as an omission (36 of ENG-WNP3's 47). This writes
+    the entry, bound to the record by the paramsHash the acknowledgement hands back. The one home for both delivery
+    paths (on_stop_inbox below, the background waiter).
+      - Only a FIRST acknowledgement that carries both the reference and the hash is recorded. A repeated one
+        (already) would make a second entry for one reference, which reads as a reused reference; an answer with no
+        hash (a registry older than this) would make an entry the registry cannot verify, which reads as misbound.
+        In both cases nothing is written and the delivery behaves as it did before this change.
+      - Like every local record (_record), a failure here never changes what the model is given: the registry's record
+        is the ceremony (rule 3), and a missing local entry shows as the omission it is."""
+    try:
+        if not isinstance(ack, dict) or ack.get("already"):
+            return
+        msg = ack.get("message")
+        ref = msg.get("authRef") if isinstance(msg, dict) else None
+        ph = ack.get("paramsHash")
+        if not (isinstance(ref, str) and ref and isinstance(ph, str) and ph):
+            return
+        _record(ref, "session-inbox", "session-inbox", client, ph, run_ref=(run or {}).get("runRef"))
+    except Exception:                            # noqa: BLE001
+        return
+
+
 def on_stop_inbox(data: dict, cfg: dict, client: XchkClient, run: dict | None) -> None:
     if HARNESS not in ("claude", "grok"):
         return
@@ -2958,6 +2983,7 @@ def on_stop_inbox(data: dict, cfg: dict, client: XchkClient, run: dict | None) -
             return
         if st != 200:
             return
+        record_inbox_delivery(_ack, client, run)   # the host's own entry for the delivery (9 Dec 2026)
         who = str(msg.get("byEmail") or "the plate's thread")
         stop_block(f"xchk: a message from {who} via the thread of plate {run.get('plate')} "
                    f"(the person continuing this session from the phone or the wall): {msg['text'].strip()}"
