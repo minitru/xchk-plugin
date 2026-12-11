@@ -72,6 +72,142 @@ def _artifact_hash(tool_input: dict):
         return None
 
 
+# A STEP THAT WAS ALLOWED AND THEN DID NOT RUN (10 Dec 2026; Sean, of ENG-WNP3 purple again: "again", then "Yes, write the
+# patch"). The gate allows a call at PreToolUse; the harness can still stop it before it starts: the person says no at
+# its permission prompt, or its own safety check refuses. No tool ran, so PostToolUse and PostToolUseFailure never fire,
+# nothing reports an end, and fifteen minutes later the plate reads "ran and never said how it ended" until a person
+# records a finding by hand (six times on ENG-WNP3, 6-10 Dec). Claude Code tells no hook about a refusal at the prompt,
+# so the gate reads what the harness itself wrote: at the allow it leaves a note under the call's tool_use_id, and after
+# a later tool, or at Stop, it looks in the session's transcript for that call's result. A result that is the harness's
+# own refusal is reported as failed, by the decision's reference, with a hash that says it did not run. A result of any
+# other kind means the call ran, and the events above report it. No result yet means it may still be running: the note
+# waits. Only a harness that sends tool_use_id and transcript_path leaves a note; the others are as they were.
+# Bookkeeping throughout: nothing here can change a decision, and every failure is silence.
+NOT_RUN_SIGNS = (
+    "The user doesn't want to proceed with this tool use",            # refused at the permission prompt
+    "Permission for this command was denied by a built-in",           # the harness's own safety check
+)
+PENDING_TTL_SEC = 24 * 60 * 60            # a note this old is dropped unreported: the decision stays unknown, as before
+PENDING_SETTLE_SEC = 2                    # the transcript is written a moment after the hook returns
+TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024   # the refusal is recent; a long session's transcript is not read whole
+
+
+def _safe_id(value) -> str:
+    return "".join(c for c in str(value or "") if c.isalnum() or c in "-_")[:96]
+
+
+def _session_of(data: dict) -> str:
+    return str(data.get("session_id") or data.get("conversation_id") or data.get("conversationId") or "")
+
+
+def pending_mark(state_dir, data: dict, auth_ref, tool: str, summary: str, now=None) -> None:
+    """Leave the note for a call the licence just allowed. Never raises."""
+    try:
+        sid, tid = _safe_id(_session_of(data)), _safe_id(data.get("tool_use_id"))
+        transcript = data.get("transcript_path")
+        if not sid or not tid or not auth_ref or not isinstance(transcript, str) or not transcript.endswith(".jsonl"):
+            return
+        d = Path(state_dir) / "pending"
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
+        fd = os.open(d / f"{sid}.{tid}.json", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"authRef": str(auth_ref), "tool": str(tool), "summary": str(summary)[:400], "toolUseId": str(data.get("tool_use_id")),
+                       "transcript": transcript, "at": time.time() if now is None else now}, f)
+    except Exception:
+        pass
+
+
+def pending_clear(state_dir, data: dict) -> None:
+    """The call ran and its end is being reported: its note goes. Never raises."""
+    try:
+        sid, tid = _safe_id(_session_of(data)), _safe_id(data.get("tool_use_id"))
+        if sid and tid:
+            (Path(state_dir) / "pending" / f"{sid}.{tid}.json").unlink()
+    except Exception:
+        pass
+
+
+def _results_in_tail(transcript: str, wanted: set) -> dict:
+    """tool_use_id -> (is_error, text) for the wanted calls whose result is in the transcript's tail."""
+    found: dict = {}
+    try:
+        p = Path(transcript)
+        if not p.is_file():
+            return found
+        with p.open("rb") as f:
+            size = p.stat().st_size
+            f.seek(max(0, size - TRANSCRIPT_TAIL_BYTES))
+            tail = f.read().decode("utf-8", "replace")
+    except Exception:
+        return found
+    for line in tail.splitlines():
+        if '"tool_result"' not in line:
+            continue
+        try:
+            content = (json.loads(line).get("message") or {}).get("content")
+        except Exception:
+            continue   # the tail's first line is usually cut
+        for block in content if isinstance(content, list) else []:
+            if not isinstance(block, dict) or block.get("type") != "tool_result" or block.get("tool_use_id") not in wanted:
+                continue
+            c = block.get("content")
+            text = c if isinstance(c, str) else " ".join(str(x.get("text") or "") for x in c if isinstance(x, dict)) if isinstance(c, list) else ""
+            found[block.get("tool_use_id")] = (bool(block.get("is_error")), text)
+    return found
+
+
+def not_run_sweep(state_dir, session_id: str, client, now=None) -> int:
+    """Report the session's allowed calls that the harness then refused. Returns how many were reported. Never raises."""
+    reported = 0
+    try:
+        sid = _safe_id(session_id)
+        d = Path(state_dir) / "pending"
+        if not sid or not d.is_dir():
+            return 0
+        t = time.time() if now is None else now
+        notes = []
+        for f in d.glob(f"{sid}.*.json"):
+            try:
+                note = json.loads(f.read_text())
+                age = t - float(note.get("at") or 0)
+            except Exception:
+                continue
+            if age > PENDING_TTL_SEC:
+                f.unlink()
+            elif age >= PENDING_SETTLE_SEC and note.get("toolUseId") and note.get("authRef"):
+                notes.append((f, note))
+        by_transcript: dict = {}
+        for f, note in notes:
+            by_transcript.setdefault(str(note.get("transcript") or ""), []).append((f, note))
+        for transcript, group in by_transcript.items():
+            results = _results_in_tail(transcript, {n["toolUseId"] for _, n in group})
+            for f, note in group:
+                got = results.get(note["toolUseId"])
+                if got is None:
+                    continue                       # no result yet: it may still be running
+                is_error, text = got
+                sign = next((s for s in NOT_RUN_SIGNS if is_error and text.lstrip().startswith(s)), None)
+                if sign is None:
+                    f.unlink()                     # it ran: PostToolUse or PostToolUseFailure reports it
+                    continue
+                body = {
+                    "authRef": note["authRef"], "tool": note.get("tool"), "summary": note.get("summary"), "status": "failed",
+                    # the hash says what kind of ending this was: the harness refused the call and nothing ran
+                    "resultHash": hashlib.sha256(json.dumps({"not_run": sign}, sort_keys=True).encode("utf-8")).hexdigest(),
+                    "endedAt": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + "Z",
+                }
+                try:
+                    client.request("POST", "/api/agents/outcome", body=body, timeout=5)
+                except Exception:
+                    continue                       # the registry did not take it: the note waits for the next sweep
+                f.unlink()
+                reported += 1
+    except Exception:
+        pass
+    return reported
+
+
 def main() -> None:
     try:
         raw = sys.stdin.buffer.read(MAX_STDIN_BYTES)
@@ -138,6 +274,8 @@ def main() -> None:
         if run and run.get("runSeq") is not None:
             body["runSeq"] = run["runSeq"]
         client.request("POST", "/api/agents/outcome", body=body, timeout=5)
+        pending_clear(gate.STATE_DIR, data)                    # this call ran: its note goes (10 Dec 2026)
+        not_run_sweep(gate.STATE_DIR, session_id, client)      # and any earlier call the harness refused is reported
         if answered:
             gate.grok_answer_mark(raw, cfg, "")
         # 17 Oct 2026: the answer stays on the host, for the act-against-content reading made at the next act

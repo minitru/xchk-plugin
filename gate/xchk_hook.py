@@ -121,7 +121,7 @@ def _record(auth_ref, tool, intent, client=None, params_hash=None, run_ref=None)
 
 # 0.1.38 (21 Nov 2026): the session bridge's write rail at Stop (on_stop_inbox). The line below stays bare: the
 # release scripts read the version from it with a closing-quote-at-end-of-line pattern (22 Nov 2026).
-PLUGIN_VERSION = "0.1.56"
+PLUGIN_VERSION = "0.1.57"
 # 16 Nov 2026: was 512 KiB, and a payload cut at the cap failed to parse and exited 0, so a Write or a heredoc over
 # 512 KiB ran with no decision at all (payload_mutation_bench.py). The cap stays as a bound on memory; a payload
 # that reaches it is refused unread in main(), never parsed short.
@@ -1467,6 +1467,17 @@ def preauth_mark(data: dict, tool_input, why: str) -> None:
         pass
 
 
+
+def not_run_note(data: dict, auth: dict, mapped: str, summary: str) -> None:
+    """Leave the outcome hook's note for a call just allowed, so a call the harness then refuses is reported as not
+    run (10 Dec 2026; see the outcome hook, which owns how a decision ended). Bookkeeping: never fails the allow."""
+    try:
+        import xchk_outcome_hook as _ended
+        _ended.pending_mark(STATE_DIR, data, auth.get("authRef"), mapped, summary)
+    except Exception:
+        pass
+
+
 def preauth_found(data: dict) -> dict | None:
     key = _preauth_key(data, data.get("tool_input"))
     if not key:
@@ -2608,6 +2619,7 @@ def on_pre_tool_use(data: dict, cfg: dict, client: XchkClient) -> None:
         _record(auth.get("authRef"), mapped, summary or tool_name, client, auth.get("paramsHash"),
                 run_ref=(run or {}).get("runRef"))
         preauth_mark(data, tool_input, f"allowed under {run_ref}")
+        not_run_note(data, auth, mapped, summary or tool_name)
         decide("allow", f"xchk: allowed under {run_ref} (area {area})")
     if auth.get("disposition") == "forbid":
         # the owner left xChk and ordered the gate off this machine: this is its last call (26 Nov 2026)
@@ -2673,10 +2685,12 @@ def on_pre_tool_use(data: dict, cfg: dict, client: XchkClient) -> None:
             _record(auth.get("authRef"), mapped, f"amended by {amend.get('byEmail') or approver}: {amended_cmd[:300]}", client,
                     _ah.sha256(amended_cmd.encode("utf-8")).hexdigest(), run_ref=(run or {}).get("runRef"))
             preauth_mark(data, updated, f"approved with changes, attestation {att_id}")
+            not_run_note(data, auth, mapped, summary or tool_name)
             decide("allow", f"xchk: approved WITH CHANGES by {amend.get('byEmail') or approver} — running the amended command (attestation {att_id}, area {amend.get('area') or area}, {run_ref})", updated)
         _record(auth.get("authRef"), mapped, summary or tool_name, client, auth.get("paramsHash"),
                 run_ref=(run or {}).get("runRef"))
         preauth_mark(data, tool_input, f"approved, attestation {att_id}")
+        not_run_note(data, auth, mapped, summary or tool_name)
         decide("allow", f"xchk: approved by {approver} (attestation {att_id}, area {area}, {run_ref}){held_note}")
     if result.get("status") == "declined":
         # WHY THE PERSON SAID NO (25 Nov 2026): the reason the approver chose, when they chose one. The denial is the
@@ -2726,6 +2740,13 @@ def on_heartbeat(data: dict, client: XchkClient, cfg: dict | None = None) -> Non
         # force_empty: a quiet turn still attests silence (rate-limited
         # inside flush) — the host half of bilateral provable silence.
         r.flush(client, run_ref=(run or {}).get("runRef"), force_empty=True)
+    if client.configured:
+        # a call allowed this turn that the harness then refused is reported as not run (10 Dec 2026)
+        try:
+            import xchk_outcome_hook as _ended
+            _ended.not_run_sweep(STATE_DIR, str(data.get("session_id") or ""), client)
+        except Exception:
+            pass
     # LAST, after the report and the flush have done their work: the session bridge's inbox (21 Nov 2026). Nothing
     # above depends on it, and it must never be reached before the chain's record of this turn is complete.
     on_stop_inbox(data, cfg or {}, client, run)
