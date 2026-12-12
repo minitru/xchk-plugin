@@ -23,8 +23,8 @@ Security posture:
   - HTTPS is required; set XCHK_ALLOW_INSECURE=1 only for local development.
   - Tool input from the model is treated as data: it is JSON-encoded to the
     server, never shell-interpolated, and stdin is size-capped.
-  - Fail-closed is the default: gated tools are denied when the license
-    server is unreachable. A dev box may degrade open in its config file (fail_closed: "0").
+  - Fail-closed always (11 Dec 2026): gated tools are denied when the license server is unreachable, when no
+    licence is configured, and when the hook itself errors. There is no setting that degrades open.
 """
 
 from __future__ import annotations
@@ -121,7 +121,7 @@ def _record(auth_ref, tool, intent, client=None, params_hash=None, run_ref=None)
 
 # 0.1.38 (21 Nov 2026): the session bridge's write rail at Stop (on_stop_inbox). The line below stays bare: the
 # release scripts read the version from it with a closing-quote-at-end-of-line pattern (22 Nov 2026).
-PLUGIN_VERSION = "0.1.57"
+PLUGIN_VERSION = "0.1.58"
 # 16 Nov 2026: was 512 KiB, and a payload cut at the cap failed to parse and exited 0, so a Write or a heredoc over
 # 512 KiB ran with no decision at all (payload_mutation_bench.py). The cap stays as a bound on memory; a payload
 # that reaches it is refused unread in main(), never parsed short.
@@ -1064,8 +1064,14 @@ def load_config() -> dict:
     for k, v in env.items():
         if v not in (None, ""):
             cfg[k] = v
-    cfg["fail_closed"] = str(cfg.get("fail_closed", "1")).lower() in ("1", "true", "yes")
-    _record_posture(cfg["fail_closed"], env.get("fail_closed"), file_fail_closed)
+    # NO FAIL-OPEN (11 Dec 2026; Sean: "i thought we never fail open", then "Yes, write it"). The config file and the
+    # environment could each switch the gate to pass when it had no licence, could not reach the registry, hit its own
+    # error, or held an emergency stop with no signed clear; the environment outranked the file, so anything able to set
+    # a variable for the session could do it. What they ask for is still recorded below, so the registry sees a machine
+    # where someone tried; what is enforced is closed. The branches further down that read this value are now always
+    # taken on the refusing side and are left as they were, so this is the one line that decides.
+    cfg["fail_closed"] = True
+    _record_posture(True, env.get("fail_closed"), file_fail_closed)
     try:
         cfg["attest_timeout"] = float(cfg.get("attest_timeout", 600))
     except (TypeError, ValueError):
@@ -1474,6 +1480,24 @@ def not_run_note(data: dict, auth: dict, mapped: str, summary: str) -> None:
     try:
         import xchk_outcome_hook as _ended
         _ended.pending_mark(STATE_DIR, data, auth.get("authRef"), mapped, summary)
+    except Exception:
+        pass
+
+
+def ceiling_level(auth: dict, hold) -> int | None:
+    """The level a ceiling hold is routed to (11 Dec 2026), or None: not a ceiling hold, no level named, or a hold
+    for the owner, which stays the owner's to answer."""
+    lvl = auth.get("escalateToLevel")
+    ok = auth.get("code") == "ceiling" and not hold and isinstance(lvl, int) and not isinstance(lvl, bool) and 1 <= lvl <= 6
+    return lvl if ok else None
+
+
+def approved_not_run(client, auth: dict, mapped: str, summary: str, why: str) -> None:
+    """An approved call the gate itself then refuses is reported as not run (11 Dec 2026), so the record does not end
+    at "approved". The outcome hook owns how a decision ended. Bookkeeping: never changes the refusal."""
+    try:
+        import xchk_outcome_hook as _ended
+        _ended.report_not_run(client, auth.get("authRef"), mapped, summary, why)
     except Exception:
         pass
 
@@ -2508,8 +2532,8 @@ def on_pre_tool_use(data: dict, cfg: dict, client: XchkClient) -> None:
             decide("deny", f"xchk: {hold} — held for the owner's approval, but no licence is configured here and nobody can be asked; refusing")
         if cfg["fail_closed"]:
             # No escape hatch in the message (20 Nov 2026): this reason is shown to the AGENT, and it used to name the
-            # environment variable that switches the gate to fail-open. Under a locked install that variable is ignored
-            # (docs/design/LOCKED-INSTALL-2026-11-20.md); under any install the agent is not the one to be told.
+            # environment variable that switches the gate to fail-open. The agent is not the one to be told. (11 Dec 2026:
+            # a locked install that ignores that variable is a design, docs/design/LOCKED-INSTALL-2026-11-20.md, not built.)
             decide("deny", "xchk: license client not configured — failing closed")
         sys.exit(0)
 
@@ -2653,6 +2677,7 @@ def on_pre_tool_use(data: dict, cfg: dict, client: XchkClient) -> None:
         action_summary=hold_payload(tool_name, tool_input, decoded),   # the whole command or edit, not its opening (5 Nov 2026)
         auth=auth,
         delegation_chain=chain,
+        min_level=ceiling_level(auth, hold),
         ttl=int(cfg["attest_timeout"]),
     )
     if not att_id:
@@ -2673,12 +2698,14 @@ def on_pre_tool_use(data: dict, cfg: dict, client: XchkClient) -> None:
         from xchk_client import action_params_hash
         want, got = action_params_hash(mapped, args), result.get("actionParamsHash")
         if not want or not got or want != got:
+            approved_not_run(client, auth, mapped, summary or tool_name, "approval_not_bound_to_this_call")
             decide("deny", f"xchk: approved by {approver}, but the approval is not bound to this exact call (attestation {att_id}: "
                            f"the registry's action digest {str(got)[:12] if got else 'is missing'}, this call's {want[:12] if want else 'cannot be recomputed'}) — not executing")
         amend = result.get("amendment")
         if amend:
             updated, aerr = apply_amendment(mapped, tool_input, amend)
             if aerr:
+                approved_not_run(client, auth, mapped, summary or tool_name, "amendment_cannot_run")
                 decide("deny", f"xchk: approved WITH CHANGES by {approver} but the amendment cannot run here ({aerr}) — not executing the original either (attestation {att_id})")
             import hashlib as _ah
             amended_cmd = updated.get("command", "")

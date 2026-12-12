@@ -248,6 +248,11 @@ class XchkClient:
                 # who the registry says answers, when it names one (a claimed learner's plate's registrant,
                 # 10 Oct 2026); the hook uses it only when this machine was fitted with no approver
                 "approver": (data or {}).get("approver"),
+                # 11 Dec 2026: why it is held and, for a ceiling hold, the level that could allow it. The registry has
+                # routed an ask by minLevel since 4 Sep 2026 and was never sent one, because these were dropped here.
+                "code": (data or {}).get("code"),
+                "reason": (data or {}).get("reason"),
+                "escalateToLevel": (data or {}).get("escalateToLevel"),
                 **ref,
             }
 
@@ -268,6 +273,7 @@ class XchkClient:
         policy_id: Optional[str] = None,
         policy_name: Optional[str] = None,
         levels: Optional[list] = None,
+        min_level: Optional[int] = None,
         ttl: Optional[int] = None,
         post_execution_alert: bool = False,
     ) -> tuple[Optional[str], Optional[str]]:
@@ -310,6 +316,10 @@ class XchkClient:
             body["policyName"] = policy_name
         elif levels:
             body["levels"] = levels
+        elif isinstance(min_level, int) and not isinstance(min_level, bool) and 1 <= min_level <= 6:
+            # A ceiling hold (11 Dec 2026): no rule of our own, so the registry routes the ask to a person who holds
+            # this level in the action's area. Sending the one-person rule below would ask the principal instead.
+            body["minLevel"] = min_level
         else:
             area = (auth or {}).get("area") or "operations"
             email = target_email.lower().strip()

@@ -157,6 +157,26 @@ def _results_in_tail(transcript: str, wanted: set) -> dict:
     return found
 
 
+def _not_run_body(auth_ref, tool, summary, sign, t) -> dict:
+    """The outcome report for a decision that ran nothing. The hash says what kind of ending it was."""
+    return {
+        "authRef": auth_ref, "tool": tool, "summary": summary, "status": "failed",
+        "resultHash": hashlib.sha256(json.dumps({"not_run": sign}, sort_keys=True).encode("utf-8")).hexdigest(),
+        "endedAt": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + "Z",
+    }
+
+
+def report_not_run(client, auth_ref, tool, summary, why, now=None) -> bool:
+    """Report at once that a decision ran nothing (11 Dec 2026: an approved call the gate then refused). Never raises."""
+    try:
+        if not auth_ref:
+            return False
+        client.request("POST", "/api/agents/outcome", body=_not_run_body(auth_ref, tool, str(summary or "")[:400], why, time.time() if now is None else now), timeout=5)
+        return True
+    except Exception:
+        return False
+
+
 def not_run_sweep(state_dir, session_id: str, client, now=None) -> int:
     """Report the session's allowed calls that the harness then refused. Returns how many were reported. Never raises."""
     reported = 0
@@ -191,12 +211,7 @@ def not_run_sweep(state_dir, session_id: str, client, now=None) -> int:
                 if sign is None:
                     f.unlink()                     # it ran: PostToolUse or PostToolUseFailure reports it
                     continue
-                body = {
-                    "authRef": note["authRef"], "tool": note.get("tool"), "summary": note.get("summary"), "status": "failed",
-                    # the hash says what kind of ending this was: the harness refused the call and nothing ran
-                    "resultHash": hashlib.sha256(json.dumps({"not_run": sign}, sort_keys=True).encode("utf-8")).hexdigest(),
-                    "endedAt": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + "Z",
-                }
+                body = _not_run_body(note["authRef"], note.get("tool"), note.get("summary"), sign, t)   # the harness refused the call and nothing ran
                 try:
                     client.request("POST", "/api/agents/outcome", body=body, timeout=5)
                 except Exception:
