@@ -121,7 +121,7 @@ def _record(auth_ref, tool, intent, client=None, params_hash=None, run_ref=None)
 
 # 0.1.38 (21 Nov 2026): the session bridge's write rail at Stop (on_stop_inbox). The line below stays bare: the
 # release scripts read the version from it with a closing-quote-at-end-of-line pattern (22 Nov 2026).
-PLUGIN_VERSION = "0.1.58"
+PLUGIN_VERSION = "0.1.59"
 # 16 Nov 2026: was 512 KiB, and a payload cut at the cap failed to parse and exited 0, so a Write or a heredoc over
 # 512 KiB ran with no decision at all (payload_mutation_bench.py). The cap stays as a bound on memory; a payload
 # that reaches it is refused unread in main(), never parsed short.
@@ -241,7 +241,20 @@ CATCHALL_WIRE = "tool"
 # in the record at best, and at worst a human-approval prompt over a UUID no
 # operator could adjudicate. Deferred to the harness's own permission flow,
 # never recorded as an allow: it is not the agent acting on the user's work.
-INTERNAL_PATH_RE = re.compile(r"/\.cursor/projects/[^/]+/agent-tools/")
+#
+# 12 Dec 2026 (AARM re-read, fault 1): this was a pattern searched for anywhere in the path AS TYPED, and its exit
+# ran before a gate-critical hold was enforced. A target spelled <home>/.cursor/projects/x/agent-tools/../../../../.zshrc
+# matched while resolving to a shell init file, so a write the gate holds for the owner could leave ungated and
+# unrecorded. It is now the RESOLVED path that must sit under <home>/.cursor/projects/<slug>/agent-tools/, and a
+# target the gate holds is never scratch (see the call).
+def is_harness_scratch(target) -> bool:
+    if not target:
+        return False
+    try:
+        rel = _resolve(target).relative_to(_resolve(Path.home() / ".cursor" / "projects"))
+    except (ValueError, OSError):
+        return False
+    return len(rel.parts) >= 3 and rel.parts[1] == "agent-tools"
 
 # ── Gate self-protection ──────────────────────────────────────────────────────
 # A grant is authority over the USER'S work, never over the gate itself. With
@@ -2523,8 +2536,8 @@ def on_pre_tool_use(data: dict, cfg: dict, client: XchkClient) -> None:
                for r in map(_resolve, (Path.home() / ".xchk", CONFIG_PATH, STATE_DIR))):
             decide("deny", "xchk: ~/.xchk holds the license key and run tickets — never readable by the agent")
 
-    if mapped != "terminal" and target and INTERNAL_PATH_RE.search(target):
-        sys.exit(0)  # harness's own scratch — see INTERNAL_PATH_RE
+    if mapped != "terminal" and not hold and is_harness_scratch(target):
+        sys.exit(0)  # harness's own scratch — see is_harness_scratch
 
     if not client.configured:
         if hold:
