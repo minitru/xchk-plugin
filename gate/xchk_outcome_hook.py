@@ -88,6 +88,20 @@ NOT_RUN_SIGNS = (
     "Permission for this command was denied by a built-in",           # the harness's own safety check
 )
 PENDING_TTL_SEC = 24 * 60 * 60            # a note this old is dropped unreported: the decision stays unknown, as before
+# EVERY ENDING IS REPORTED (13 Dec 2026; Sean, of four steps on ENG-WNP3 that "never said how they ended": a hold the gate
+# gave up waiting on, two calls during the registry's outage on 13 Dec, and a call he stopped). Three gaps closed here:
+#  - a report the registry did not take (no answer, or a 5xx) was dropped as if delivered: it now waits in an outbox and
+#    is sent at the next sweep, oldest first;
+#  - a call the person stopped before it finished left no PostToolUse and no sign the sweep knew: it is now reported as
+#    failed, its hash saying it was interrupted (it may have done part of its work, so it is not "not run");
+#  - a call refused because the registry did not answer has no reference to report against: it is reported by tool and
+#    summary, as the outcome route has always allowed, and the registry matches it to a decision it made in the last hour.
+INTERRUPT_SIGNS = (
+    "[Request interrupted by user",                                   # Claude Code, the person pressed stop
+    "[Stopped by the user",                                            # the desktop app's wording of the same
+)
+OUTBOX_TTL_SEC = 24 * 60 * 60             # a report kept longer than this is dropped: the decision stays unknown
+OUTBOX_NOREF_TTL_SEC = 50 * 60            # the registry matches a report without a reference only within an hour
 PENDING_SETTLE_SEC = 2                    # the transcript is written a moment after the hook returns
 TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024   # the refusal is recent; a long session's transcript is not read whole
 
@@ -166,13 +180,97 @@ def _not_run_body(auth_ref, tool, summary, sign, t) -> dict:
     }
 
 
-def report_not_run(client, auth_ref, tool, summary, why, now=None) -> bool:
-    """Report at once that a decision ran nothing (11 Dec 2026: an approved call the gate then refused). Never raises."""
+def _delivered(resp) -> bool:
+    """The registry took the report, or refused it for good (a 4xx other than 429). No answer (-1), a 5xx or a 429 is
+    not delivered. None is what an older client returned on success."""
+    if resp is None:
+        return True
+    try:
+        code = int(resp[0])
+    except Exception:
+        return False
+    return 200 <= code < 500 and code != 429
+
+
+def _outbox_put(state_dir, body, now=None) -> None:
+    try:
+        d = Path(state_dir) / "outbox"
+        d.mkdir(parents=True, exist_ok=True)
+        t = time.time() if now is None else now
+        key = hashlib.sha256(json.dumps(body, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+        fd = os.open(d / f"{int(t):012d}.{key}.json", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"at": t, "body": body}, f)
+    except Exception:
+        pass
+
+
+def post_outcome(client, body, state_dir=None, now=None) -> bool:
+    """Send one outcome. One the registry did not take waits in the outbox for the next sweep (13 Dec 2026). Never raises."""
+    try:
+        resp = client.request("POST", "/api/agents/outcome", body=body, timeout=5)
+    except Exception:
+        resp = (-1, None)
+    if _delivered(resp):
+        return True
+    if state_dir is not None:
+        _outbox_put(state_dir, body, now)
+    return False
+
+
+def flush_outbox(state_dir, client, now=None) -> int:
+    """Send what the outbox holds, oldest first; stop at the first the registry still does not take. Never raises."""
+    sent = 0
+    try:
+        d = Path(state_dir) / "outbox"
+        if not d.is_dir():
+            return 0
+        t = time.time() if now is None else now
+        for p in sorted(d.glob("*.json")):
+            try:
+                item = json.loads(p.read_text())
+                body, age = item["body"], t - float(item.get("at") or 0)
+            except Exception:
+                p.unlink()
+                continue
+            if age > (OUTBOX_TTL_SEC if body.get("authRef") else OUTBOX_NOREF_TTL_SEC):
+                p.unlink()
+                continue
+            try:
+                resp = client.request("POST", "/api/agents/outcome", body=body, timeout=5)
+            except Exception:
+                resp = (-1, None)
+            if not _delivered(resp):
+                break                              # the registry is still away: the rest wait, in order
+            p.unlink()
+            sent += 1
+    except Exception:
+        pass
+    return sent
+
+
+def report_not_run(client, auth_ref, tool, summary, why, now=None, state_dir=None) -> bool:
+    """Report at once that a decision ran nothing (11 Dec 2026: an approved call the gate then refused; 13 Dec: a hold
+    the gate stopped waiting on). Kept in the outbox when the registry does not take it. Never raises."""
     try:
         if not auth_ref:
             return False
-        client.request("POST", "/api/agents/outcome", body=_not_run_body(auth_ref, tool, str(summary or "")[:400], why, time.time() if now is None else now), timeout=5)
-        return True
+        return post_outcome(client, _not_run_body(auth_ref, tool, str(summary or "")[:400], why, time.time() if now is None else now), state_dir, now)
+    except Exception:
+        return False
+
+
+def report_unanswered(client, tool, summary, run_seq, why, now=None, state_dir=None) -> bool:
+    """A call refused because the registry did not answer (13 Dec 2026). The gate holds no reference, so the report names
+    the tool and summary, and the run; the registry matches it to the newest decision of theirs in the last hour that has
+    no ending, if it made one. It is sent when the registry is back. Never raises."""
+    try:
+        t = time.time() if now is None else now
+        body = _not_run_body(None, tool, str(summary or "")[:400], why, t)
+        body.pop("authRef", None)
+        if run_seq is not None:
+            body["runSeq"] = run_seq
+        return post_outcome(client, body, state_dir, now)
     except Exception:
         return False
 
@@ -181,6 +279,7 @@ def not_run_sweep(state_dir, session_id: str, client, now=None) -> int:
     """Report the session's allowed calls that the harness then refused. Returns how many were reported. Never raises."""
     reported = 0
     try:
+        flush_outbox(state_dir, client, now)      # what the registry did not take before goes first (13 Dec 2026)
         sid = _safe_id(session_id)
         d = Path(state_dir) / "pending"
         if not sid or not d.is_dir():
@@ -208,13 +307,18 @@ def not_run_sweep(state_dir, session_id: str, client, now=None) -> int:
                     continue                       # no result yet: it may still be running
                 is_error, text = got
                 sign = next((s for s in NOT_RUN_SIGNS if is_error and text.lstrip().startswith(s)), None)
-                if sign is None:
+                stopped = next((s for s in INTERRUPT_SIGNS if text.lstrip().startswith(s)), None)
+                if sign is None and stopped is None:
                     f.unlink()                     # it ran: PostToolUse or PostToolUseFailure reports it
                     continue
                 body = _not_run_body(note["authRef"], note.get("tool"), note.get("summary"), sign, t)   # the harness refused the call and nothing ran
+                if sign is None:                   # stopped by the person: it may have done part of its work, so it is not "not run"
+                    body["resultHash"] = hashlib.sha256(json.dumps({"interrupted": stopped}, sort_keys=True).encode("utf-8")).hexdigest()
                 try:
-                    client.request("POST", "/api/agents/outcome", body=body, timeout=5)
+                    resp = client.request("POST", "/api/agents/outcome", body=body, timeout=5)
                 except Exception:
+                    resp = (-1, None)
+                if not _delivered(resp):
                     continue                       # the registry did not take it: the note waits for the next sweep
                 f.unlink()
                 reported += 1
@@ -288,7 +392,7 @@ def main() -> None:
         run = gate.load_run(session_id)
         if run and run.get("runSeq") is not None:
             body["runSeq"] = run["runSeq"]
-        client.request("POST", "/api/agents/outcome", body=body, timeout=5)
+        post_outcome(client, body, gate.STATE_DIR)             # kept in the outbox when the registry does not take it (13 Dec 2026)
         pending_clear(gate.STATE_DIR, data)                    # this call ran: its note goes (10 Dec 2026)
         not_run_sweep(gate.STATE_DIR, session_id, client)      # and any earlier call the harness refused is reported
         if answered:

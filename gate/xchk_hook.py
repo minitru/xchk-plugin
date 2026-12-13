@@ -121,7 +121,7 @@ def _record(auth_ref, tool, intent, client=None, params_hash=None, run_ref=None)
 
 # 0.1.38 (21 Nov 2026): the session bridge's write rail at Stop (on_stop_inbox). The line below stays bare: the
 # release scripts read the version from it with a closing-quote-at-end-of-line pattern (22 Nov 2026).
-PLUGIN_VERSION = "0.1.59"
+PLUGIN_VERSION = "0.1.60"
 # 16 Nov 2026: was 512 KiB, and a payload cut at the cap failed to parse and exited 0, so a Write or a heredoc over
 # 512 KiB ran with no decision at all (payload_mutation_bench.py). The cap stays as a bound on memory; a payload
 # that reaches it is refused unread in main(), never parsed short.
@@ -1510,7 +1510,17 @@ def approved_not_run(client, auth: dict, mapped: str, summary: str, why: str) ->
     at "approved". The outcome hook owns how a decision ended. Bookkeeping: never changes the refusal."""
     try:
         import xchk_outcome_hook as _ended
-        _ended.report_not_run(client, auth.get("authRef"), mapped, summary, why)
+        _ended.report_not_run(client, auth.get("authRef"), mapped, summary, why, state_dir=STATE_DIR)
+    except Exception:
+        pass
+
+
+def unanswered_not_run(client, mapped: str, summary: str, run, why: str) -> None:
+    """A call refused because the registry did not answer is reported as not run when it is back (13 Dec 2026): the
+    registry may have recorded the decision before its answer was lost. Bookkeeping: never changes the refusal."""
+    try:
+        import xchk_outcome_hook as _ended
+        _ended.report_unanswered(client, mapped, summary, (run or {}).get("runSeq"), why, state_dir=STATE_DIR)
     except Exception:
         pass
 
@@ -2634,6 +2644,7 @@ def on_pre_tool_use(data: dict, cfg: dict, client: XchkClient) -> None:
                                 delegation_chain=chain, labels=labels, tags=_cost_current(session_id), rationale=rationale)
 
     if auth.get("skip"):
+        unanswered_not_run(client, mapped, summary or f"{HARNESS_LABEL} {tool_name}", run, "registry_unanswered")
         if hold:
             # The owner cannot be asked when the registry cannot be reached: the hold refuses, fail-open or not.
             decide("deny", f"xchk: {hold} — held for the owner's approval, but the registry cannot be reached ({auth.get('reason')}); refusing")
@@ -2736,6 +2747,8 @@ def on_pre_tool_use(data: dict, cfg: dict, client: XchkClient) -> None:
         # WHY THE PERSON SAID NO (25 Nov 2026): the reason the approver chose, when they chose one. The denial is the
         # same with or without it; decline_note decides what may be printed.
         decide("deny", f"xchk: DENIED by {approver}{decline_note(result.get('declineReason'))} (attestation {att_id})")
+    # the gate stopped waiting (timeout, expiry): a yes that comes later must not read as a step that ran (13 Dec 2026)
+    approved_not_run(client, auth, mapped, summary or tool_name, f"approval_{result.get('status') or 'failed'}")
     decide("deny", f"xchk: approval {result.get('status') or 'failed'} (attestation {att_id}) — not executing")
 
 
