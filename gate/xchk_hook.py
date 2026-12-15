@@ -121,7 +121,7 @@ def _record(auth_ref, tool, intent, client=None, params_hash=None, run_ref=None)
 
 # 0.1.38 (21 Nov 2026): the session bridge's write rail at Stop (on_stop_inbox). The line below stays bare: the
 # release scripts read the version from it with a closing-quote-at-end-of-line pattern (22 Nov 2026).
-PLUGIN_VERSION = "0.1.60"
+PLUGIN_VERSION = "0.1.61"
 # 16 Nov 2026: was 512 KiB, and a payload cut at the cap failed to parse and exited 0, so a Write or a heredoc over
 # 512 KiB ran with no decision at all (payload_mutation_bench.py). The cap stays as a bound on memory; a payload
 # that reaches it is refused unread in main(), never parsed short.
@@ -366,6 +366,59 @@ def _resolve(path) -> Path:
         return Path(str(path))
 
 
+def _file_id(p):
+    try:
+        st = os.stat(p)
+        return (st.st_dev, st.st_ino)
+    except (OSError, ValueError):
+        return None
+
+
+def _in_any(target, roots) -> bool:
+    """Is this path one of these roots, or inside one. 15 Dec 2026 (found by the OWASP read's fix): the test compared
+    spellings, and on macOS one folder has several that realpath does not bring together: other capitals (~/.XCHK), the
+    data volume (/System/Volumes/Data/Users/...), the inode (/.vol/<device>/<inode>). Each opened the licence key and
+    the gate's own files past the read refusal, the write hold and the shell screen. So a path is inside a root when
+    its spelling is, ignoring case, OR when it or a folder above it IS the root on disk. Ignoring case on a system that
+    does not can only hold more."""
+    t = _resolve(target)
+    real = [_resolve(r) for r in roots]
+    low = str(t).casefold()
+    if any(low == r or low.startswith(r.rstrip("/") + "/") for r in (str(x).casefold() for x in real)):
+        return True
+    ids = {_file_id(r) for r in real} - {None}
+    return bool(ids) and any(_file_id(p) in ids for p in (t, *t.parents))
+
+
+def licence_stores() -> list:
+    """Where the licence key and run tickets live: never readable by the agent."""
+    return [Path.home() / ".xchk", CONFIG_PATH, STATE_DIR]
+
+
+def search_reaches_licence_store(tool_name: str, tool_input: dict, cwd) -> bool:
+    """Grep, Glob and LS leave the gate unasked and unrecorded, and Grep prints what it finds: it read the licence key
+    the Read rule refuses (15 Dec 2026, OWASP read, fault 7). Any of them is refused inside the store. Grep is refused
+    above it too (the home folder, /), because it searches hidden folders; a search of a project is untouched."""
+    if tool_name not in ("Grep", "Glob", "LS"):
+        return False
+    stores = [p for p in licence_stores() if _file_id(p)]
+    if not stores:
+        return False
+    here = str(cwd or os.getcwd())
+    named = [v for k, v in tool_input.items() if isinstance(v, str) and v
+             and k.lower() in ("path", "file_path", "searchpath", "searchdirectory", "directorypath", "target_directory", "directory")]
+    if tool_name == "Glob":   # a pattern may carry its own folder: ~/x/*.json
+        head = re.split(r"[*?\[{]", str(tool_input.get("pattern") or ""), maxsplit=1)[0]
+        if "/" in head:
+            named.append(head)
+    for v in named or [here]:
+        p = os.path.expanduser(os.path.expandvars(v))
+        p = p if os.path.isabs(p) else os.path.join(here, p)
+        if _in_any(p, stores) or (tool_name == "Grep" and any(_in_any(s, [p]) for s in stores)):
+            return True
+    return False
+
+
 def is_protected_path(target: str) -> bool:
     if not target:
         return False
@@ -376,9 +429,9 @@ def is_protected_path(target: str) -> bool:
     # protected-path candidate as protected (F1).
     if "$" in str(t):
         return True
-    if t.name in GATE_FILE_NAMES:
+    if t.name.casefold() in GATE_FILE_NAMES:
         return True
-    return any(t == r or r in t.parents for r in map(_resolve, protected_roots()))
+    return _in_any(target, protected_roots())
 
 
 _BOUNDARY = r"(?:^|[\s\"'=:;|&(<>`])"
@@ -395,7 +448,7 @@ def command_names_protected_path(command: str, cwd) -> bool:
         words = _xk_shlex.split(command)
     except ValueError:
         words = command.split()
-    roots = [_resolve(r) for r in screened_roots()]
+    roots = screened_roots()
     for w in words:
         w = re.sub(r"^\d*[<>]+[&|]?", "", w)             # a redirection glued to its target: >>../../.zprofile
         if "=" in w and not w.startswith(("/", ".", "~")):
@@ -403,8 +456,7 @@ def command_names_protected_path(command: str, cwd) -> bool:
         if not w or "$" in w or "`" in w or not ("/" in w or w.startswith((".", "~"))):
             continue
         p = os.path.expanduser(w)
-        t = _resolve(p if os.path.isabs(p) else os.path.join(str(cwd), p))
-        if any(t == r or r in t.parents for r in roots):
+        if _in_any(p if os.path.isabs(p) else os.path.join(str(cwd), p), roots):
             return True
     return False
 
@@ -458,7 +510,7 @@ def bash_screen():
     read vs write cannot be told apart in an unparsed string, and ~/.xchk
     holds the API key besides. Fail-safe wins; the denial reason says why."""
     home = str(Path.home())
-    forms = set(GATE_FILE_NAMES) | set(SHELL_INIT_NAMES) | set(GATE_ENV_NAMES)
+    forms = set(GATE_FILE_NAMES) | set(SHELL_INIT_NAMES)
     forms.add(".xchk")
     for root in screened_roots():
         s = str(root)
@@ -471,7 +523,9 @@ def bash_screen():
     # `/` too, so a prefix the screen cannot expand (`$h/.xchk/claude.json`, `"$H"/.zshrc`) still names them. The gate
     # file names are NOT widened this way: `hooks/xchk_hook.py` is the gate's own repo, worked on every day.
     names = "|".join(sorted(map(re.escape, (".xchk",) + SHELL_INIT_NAMES), key=len, reverse=True))
-    return re.compile(_BOUNDARY + "(?:" + alts + ")" + "|/(?:" + names + r")(?=$|[/\s\"'`;|&)<>])")
+    # 15 Dec 2026: path spellings in any capitals (macOS opens ~/.XCHK as ~/.xchk); variable names exactly as written
+    env = "|".join(map(re.escape, GATE_ENV_NAMES))
+    return re.compile(_BOUNDARY + "(?:(?i:" + alts + ")|" + env + ")" + "|/(?i:" + names + r")(?=$|[/\s\"'`;|&)<>])")
 
 
 def _deobfuscate(command: str) -> str:
@@ -2255,6 +2309,42 @@ def _verify_statement(client: XchkClient, token: str) -> dict:
         return verify_registry_jwt(token, _registry_keys(client, refresh=True), LOCKDOWN_AUD, kind=LOCKDOWN_KIND)
 
 
+def stop_while_waiting(client: XchkClient):
+    """Why a yes must not run now, or None (15 Dec 2026, OWASP and CSA reads, fault 3). The stop was checked when the
+    call was asked about and never again, so a yes given after an emergency stop ran the action. Asked again at the
+    last moment; a registry that does not say whether a stop is in effect is a no. A stop that verifies is written to
+    the ledger, so the next call needs its signed clear as usual."""
+    try:
+        doc = client.get_lockdown_statements()
+    except Exception:
+        doc = None
+    active = doc.get("active") if isinstance(doc, dict) else None
+    if not isinstance(active, list):
+        return "the registry did not say whether an emergency stop is in effect"
+    if not active:
+        return None
+    ledger = _lockdown_ledger_read()
+    _lockdown_note_kills(ledger, active, client)
+    _lockdown_ledger_write(ledger)
+    return "EMERGENCY STOP in effect: it was pulled while this call waited for an answer"
+
+
+def _lockdown_note_kills(ledger: dict, active, client: XchkClient) -> tuple:
+    """Write each verified kill to the ledger. Returns (the scopes written, what did not verify)."""
+    noted, problems = [], []
+    for a in active or []:
+        try:
+            p = _verify_statement(client, a.get("statementJwt") or "")
+            if p.get("action") == "kill":
+                key = f"{p.get('scope')}:{p.get('target')}"
+                ledger[key] = {"epoch": int(p.get("epoch") or 0), "clearedEpoch": None,
+                               "reason": p.get("reason"), "at": p.get("at"), "verified": True}
+                noted.append(key)
+        except Exception as e:
+            problems.append(f"active statement unverifiable ({e})")
+    return noted, problems
+
+
 def _lockdown_guard(auth: dict, cfg: dict, client: XchkClient) -> dict:
     """Runs on every authorize result. Records verified kills; refuses to
     honour an allow/attest while a recorded kill has no verified clear."""
@@ -2293,16 +2383,9 @@ def _lockdown_guard(auth: dict, cfg: dict, client: XchkClient) -> dict:
         if not isinstance(doc, dict):
             raise ValueError("registry did not return statements")
         # A newer verified kill on any scope re-arms the ledger.
-        for a in doc.get("active") or []:
-            try:
-                p = _verify_statement(client, a.get("statementJwt") or "")
-                if p.get("action") == "kill":
-                    key = f"{p.get('scope')}:{p.get('target')}"
-                    ledger[key] = {"epoch": int(p.get("epoch") or 0), "clearedEpoch": None,
-                                   "reason": p.get("reason"), "at": p.get("at"), "verified": True}
-                    outstanding[key] = ledger[key]
-            except Exception as e:
-                problems.append(f"active statement unverifiable ({e})")
+        noted, bad = _lockdown_note_kills(ledger, doc.get("active"), client)
+        outstanding.update({k: ledger[k] for k in noted})
+        problems.extend(bad)
         # A verified clear of strictly higher epoch releases exactly its scope.
         for c in doc.get("cleared") or []:
             key = f"{c.get('scope')}:{c.get('target')}"
@@ -2499,6 +2582,8 @@ def on_pre_tool_use(data: dict, cfg: dict, client: XchkClient) -> None:
         tool_input = {}
     mapped = TOOL_MAP.get(tool_name)
     if not mapped:
+        if search_reaches_licence_store(tool_name, tool_input, data.get("cwd")):
+            decide("deny", "xchk: this search reaches ~/.xchk, which holds the license key and run tickets and is never readable by the agent. Name the project folder to search instead.")
         if tool_name in UNGATED_TOOLS:
             sys.exit(0)  # explicitly ungated — defer to normal permission flow
         mapped = CATCHALL_WIRE  # unknown tool: gate it, let grants decide
@@ -2541,9 +2626,7 @@ def on_pre_tool_use(data: dict, cfg: dict, client: XchkClient) -> None:
             if not hold:
                 hold = classify_outside_send(_cmd)
     if mapped == "read_file" and target:
-        t = _resolve(target)
-        if any(t == r or r in t.parents
-               for r in map(_resolve, (Path.home() / ".xchk", CONFIG_PATH, STATE_DIR))):
+        if _in_any(target, licence_stores()):
             decide("deny", "xchk: ~/.xchk holds the license key and run tickets — never readable by the agent")
 
     if mapped != "terminal" and not hold and is_harness_scratch(target):
@@ -2693,6 +2776,10 @@ def on_pre_tool_use(data: dict, cfg: dict, client: XchkClient) -> None:
         decide("deny", f"xchk: area {area} requires attestation but this licence has no approver configured — denying rather than self-approving{' (' + hold + ')' if hold else ''}. Fix: set an approver on the licence so approvals route to an independent human.")
 
     held_note = f" — HELD FOR THE OWNER: {hold}" if hold else ""
+    from xchk_client import action_params_hash, whole_call_digest
+    # THE WHOLE CALL (15 Dec 2026, OWASP read, fault 1): the registry's digest covers a command's first 500 characters or
+    # a path, so every MCP call had one digest and so did two edits of one file. Those asks carry their own digest.
+    whole = whole_call_digest(mapped, tool_name, tool_input)
     att_id, err = client.create_attestation(
         prompt=f"{run_ref} (via {HARNESS_LABEL}) wants to {summary or tool_name}{label_note}{held_note}",
         target_email=approver,
@@ -2703,6 +2790,7 @@ def on_pre_tool_use(data: dict, cfg: dict, client: XchkClient) -> None:
         delegation_chain=chain,
         min_level=ceiling_level(auth, hold),
         ttl=int(cfg["attest_timeout"]),
+        action_digest=whole,
     )
     if not att_id:
         if cfg["fail_closed"]:
@@ -2719,12 +2807,15 @@ def on_pre_tool_use(data: dict, cfg: dict, client: XchkClient) -> None:
         # EXACT-ARGUMENT BINDING (16 Nov 2026): the yes must be for THIS call. The registry returns the digest of the
         # action the ask was raised for (the digest the passkey signed over); the gate recomputes it from the call it is
         # holding. Missing, unrecomputable or different: refuse, and run neither the call nor any amendment.
-        from xchk_client import action_params_hash
-        want, got = action_params_hash(mapped, args), result.get("actionParamsHash")
+        want, got = whole or action_params_hash(mapped, args), result.get("actionParamsHash")
         if not want or not got or want != got:
             approved_not_run(client, auth, mapped, summary or tool_name, "approval_not_bound_to_this_call")
             decide("deny", f"xchk: approved by {approver}, but the approval is not bound to this exact call (attestation {att_id}: "
                            f"the registry's action digest {str(got)[:12] if got else 'is missing'}, this call's {want[:12] if want else 'cannot be recomputed'}) — not executing")
+        stopped = stop_while_waiting(client)
+        if stopped:
+            approved_not_run(client, auth, mapped, summary or tool_name, "stopped_while_waiting")
+            decide("deny", f"xchk: approved by {approver}, but {stopped} (attestation {att_id}) — not executing")
         amend = result.get("amendment")
         if amend:
             updated, aerr = apply_amendment(mapped, tool_input, amend)

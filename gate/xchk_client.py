@@ -80,6 +80,23 @@ def action_params_hash(tool_name: Optional[str], args: Optional[dict]) -> Option
     return hashlib.sha256(canonical.encode("utf-8", "surrogatepass")).hexdigest()
 
 
+def whole_call_digest(mapped: Optional[str], tool_name: Optional[str], tool_input: Optional[dict]) -> Optional[str]:
+    """sha256 over the whole call, for the calls the registry's own digest does not tell apart (15 Dec 2026): everything
+    but a shell command that fits its 500 characters. Sent as `actionDigest`, which the registry binds to the ask, the
+    passkey signs over, and the poll returns; the gate compares it with the call it is holding. None for a short shell
+    command: action_params_hash covers it whole, and the registry's digest there stays the registry's."""
+    import hashlib
+    ti = tool_input if isinstance(tool_input, dict) else {}
+    if mapped == "terminal":
+        command = normalize_terminal_command(str(ti.get("command") or ""))
+        if len(command.encode("utf-16-le", "surrogatepass")) // 2 <= 500:
+            return None
+        ti = {"command": command}
+        tool_name = "terminal"
+    canonical = json.dumps({"v": "xchk-call-v1", "tool": str(tool_name or ""), "input": ti}, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
 def _ssl_context() -> ssl.SSLContext:
     try:
         import certifi
@@ -276,6 +293,7 @@ class XchkClient:
         min_level: Optional[int] = None,
         ttl: Optional[int] = None,
         post_execution_alert: bool = False,
+        action_digest: Optional[str] = None,
     ) -> tuple[Optional[str], Optional[str]]:
         """POST /api/attestations. Returns (attestationId, errorReason)."""
         body: Dict[str, Any] = {
@@ -294,6 +312,8 @@ class XchkClient:
             # 5 Nov 2026: the whole command or diff, not its opening — the gate bounds it (HOLD_PAYLOAD_CHARS) and the
             # registry clamps at the same figure (agentGovernanceService.buildAgentGovernanceFields).
             body["actionSummary"] = action_summary[:16000]
+        if action_digest:
+            body["actionDigest"] = action_digest   # 15 Dec 2026: whole_call_digest
         if args:
             if tool_name == "terminal" and args.get("command"):
                 body["command"] = normalize_terminal_command(str(args.get("command")))[:500]
