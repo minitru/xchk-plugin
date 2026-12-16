@@ -29,11 +29,16 @@ import base64
 import re
 
 DETECTOR = "xchk-inline"
-DETECTOR_VERSION = "1.3.0"
+DETECTOR_VERSION = "1.4.0"
 
 # Cap the scanned text. Tool inputs are normally small; a pathological one
 # must not turn every tool call into a regex benchmark.
-MAX_SCAN_BYTES = 256 * 1024
+# A TOOL CALL BIGGER THAN THE CAP IS HELD, NOT PASSED HALF-READ (15 Dec 2026; xchk-app docs/CONFLICTS.md row 152). Until
+# 1.4.0 the first 256 KB were read and the rest was not, so a key past that point passed with no label: the same hole the
+# grokbot-guard comparison found in its own head-and-tail cut. The cap is now 1 MiB (one costs well under a second here),
+# and too_large_to_screen() tells the hook to hold a call whose content runs past it. A person's typed words are not
+# held for size; only the opening of a request leaves the machine.
+MAX_SCAN_BYTES = 1024 * 1024
 
 
 def _luhn_ok(digits: str) -> bool:
@@ -66,11 +71,65 @@ _SECRET_PATTERNS = (
     ("pem-private-key", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----")),
     ("aws-access-key-id", re.compile(r"(?<![A-Z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Z0-9])")),
     ("github-token", re.compile(r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,}")),
-    ("openai-key", re.compile(r"(?<![A-Za-z0-9])sk-(?:proj-)?[A-Za-z0-9_-]{20,}")),
+    ("openai-key", re.compile(r"(?<![A-Za-z0-9])sk-(?!ant-)(?:proj-)?[A-Za-z0-9_-]{20,}")),
+    # 1.4.0 (15 Dec 2026; row 152, the formats grokbot-guard knows and we did not). An Anthropic key was caught, but
+    # named an OpenAI key; it has its own name now.
+    ("anthropic-key", re.compile(r"(?<![A-Za-z0-9])sk-ant-(?:api|admin|oat)[0-9]{2}-[A-Za-z0-9_-]{20,}")),
+    ("huggingface-token", re.compile(r"(?<![A-Za-z0-9])hf_[A-Za-z0-9]{34}(?![A-Za-z0-9])")),
+    ("sendgrid-key", re.compile(r"(?<![A-Za-z0-9])SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])")),
+    ("hubspot-token", re.compile(r"(?<![A-Za-z0-9])pat-(?:na|eu)[12]-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f])")),
+    ("putty-private-key", re.compile(r"PuTTY-User-Key-File-[23]:")),
+    # A password inside a database URL; a stock placeholder (user:password@, postgres:postgres@, ${VAR}) is not one.
+    ("database-url-password", re.compile(
+        r"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?)://[^\s:/@'\"]+:"
+        r"(?!(?:password|passwd|pass|pwd|secret|changeme|example|postgres|root|test|admin|guest|user|mysql|redis)@)"
+        r"(?![$<{*%])[^\s@/'\"]{4,}@")),
     ("slack-token", re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}")),
     ("google-api-key", re.compile(r"(?<![A-Za-z0-9])AIza[A-Za-z0-9_-]{35}(?![A-Za-z0-9])")),
     ("stripe-key", re.compile(r"(?<![A-Za-z0-9])(?:sk|rk)_live_[A-Za-z0-9]{16,}")),
 )
+
+
+# PUBLISHED EXAMPLE VALUES (15 Dec 2026; row 152). AWS's documentation key and the card networks' test numbers appear in
+# every SDK's docs and every payments test suite; a hold on one teaches a person to approve holds. Skipped on a TOOL CALL
+# only: a person's typed words still label them (recall first there, and test_labels_typed asserts it).
+_EXAMPLE_CARDS = frozenset((
+    "4111111111111111", "4242424242424242", "4012888888881881", "4000056655665556", "4222222222222",
+    "5555555555554444", "5105105105105100", "5200828282828210", "2223003122003222",
+    "378282246310005", "371449635398431", "6011111111111117", "6011000990139424", "3056930009020004", "3566002020360505",
+))
+
+
+def _is_example(kind: str, value: str) -> bool:
+    if kind == "card":
+        return re.sub(r"[- ]", "", value) in _EXAMPLE_CARDS
+    return "EXAMPLE" in value
+
+
+# US HEALTH IDENTIFIERS (15 Dec 2026; row 152). Each only beside its own word and only when its checksum or format holds:
+# HAS_PHI asks for level 4 and a passkey, so a guess here costs a person a hold. NPI: ten digits, Luhn over "80840" and
+# the number. DEA: two letters and seven digits, the last the DEA's own check digit. MBI: CMS's eleven-character format.
+_NPI_RE = re.compile(r"(?i:\bNPI\b)[^0-9\n]{0,24}(?<![0-9])([12][0-9]{9})(?![0-9])")
+_DEA_RE = re.compile(r"(?i:\bDEA\b)[^A-Za-z0-9\n]{0,24}(?<![A-Za-z0-9])([ABCDEFGHJKLMPRSTUX][A-Z9][0-9]{7})(?![A-Za-z0-9])")
+_MBI_C = "AC-HJKMNP-RT-Y"
+_MBI_RE = re.compile(r"(?i:\b(?:MBI|Medicare)\b)[^A-Za-z0-9\n]{0,30}(?<![A-Za-z0-9])"
+                     r"([1-9][%s][%s0-9][0-9]-?[%s][%s0-9][0-9]-?[%s]{2}[0-9]{2})(?![A-Za-z0-9])" % ((_MBI_C,) * 5))
+
+
+def _dea_ok(d: str) -> bool:
+    n = [int(c) for c in d[2:]]
+    return (n[0] + n[2] + n[4] + 2 * (n[1] + n[3] + n[5])) % 10 == n[6]
+
+
+def classify_health(blob: str) -> list:
+    kinds = []
+    if any(_luhn_ok("80840" + m.group(1)) for m in _NPI_RE.finditer(blob)):
+        kinds.append("npi")
+    if any(_dea_ok(m.group(1)) for m in _DEA_RE.finditer(blob)):
+        kinds.append("dea")
+    if _MBI_RE.search(blob):
+        kinds.append("mbi")
+    return [_label("HAS_PHI", 85, len(kinds), ",".join(kinds))] if kinds else []
 
 
 def _label(name, confidence_pct, spans, detail=None):
@@ -198,7 +257,7 @@ def classify_injection(blob: str) -> list:
     return [_label("HAS_INJECTION_SIGNAL", conf, hits, ",".join(kinds)[:60])]
 
 
-def classify(text: str) -> list:
+def classify(text: str, examples_ok: bool = False) -> list:
     """Labels for a blob of text. Never raises: a classifier that can crash
     the gate is a denial-of-service on the user's own tooling, and the honest
     degradation is 'detected nothing' — which the caller already knows how to
@@ -212,7 +271,7 @@ def classify(text: str) -> list:
         secret_hits = 0
         kinds = []
         for kind, pattern in _SECRET_PATTERNS:
-            n = len(pattern.findall(blob))
+            n = sum(1 for m in pattern.finditer(blob) if not (examples_ok and _is_example(kind, m.group(0))))
             if n:
                 secret_hits += n
                 kinds.append(kind)
@@ -221,7 +280,7 @@ def classify(text: str) -> list:
             out.append(_label("CREDENTIALS", 99, secret_hits, ",".join(sorted(kinds))[:40]))
 
         cards = [m.group(0) for m in _CARD_RE.finditer(blob)]
-        valid = [c for c in cards if _luhn_ok(re.sub(r"[- ]", "", c))]
+        valid = [c for c in cards if _luhn_ok(re.sub(r"[- ]", "", c)) and not (examples_ok and _is_example("card", c))]
         if valid:
             out.append(_label("HAS_PAYMENT", 95, len(valid), "luhn"))
 
@@ -232,6 +291,7 @@ def classify(text: str) -> list:
             out.append(_label("HAS_PII", 80, len(ssns), "ssn"))
 
         out.extend(classify_banking(blob))   # detector 1.1.0: the banking & payments watch
+        out.extend(classify_health(blob))    # detector 1.4.0: US health identifiers
         out.extend(classify_injection(blob))  # detector 1.2.2: the injection watch (SP-3 cheap step)
         return out
     except Exception:
@@ -358,4 +418,16 @@ def classify_tool_input(tool_input: dict) -> list:
         value = tool_input.get(key)
         if isinstance(value, str) and value:
             parts.append(value)
-    return classify("\n".join(parts)) if parts else []
+    return classify("\n".join(parts), examples_ok=True) if parts else []
+
+
+def too_large_to_screen(tool_input) -> bool:
+    """True when the content of a tool call runs past what classify() reads (1.4.0). The hook holds such a call for a
+    person rather than pass it with its tail unread. Never raises; anything it cannot measure is not 'too large'."""
+    try:
+        if not isinstance(tool_input, dict):
+            return False
+        total = sum(len(v) + 1 for v in (tool_input.get(k) for k in _CONTENT_KEYS) if isinstance(v, str))
+        return total > MAX_SCAN_BYTES
+    except Exception:
+        return False

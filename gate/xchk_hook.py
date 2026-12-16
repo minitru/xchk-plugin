@@ -82,6 +82,10 @@ try:
     from xchk_labels import classify_tool_input  # noqa: E402
 except Exception:  # pragma: no cover - classification never breaks the gate
     classify_tool_input = None
+try:
+    from xchk_labels import too_large_to_screen  # noqa: E402
+except Exception:  # pragma: no cover
+    too_large_to_screen = None
 
 _LOCAL_CHAIN_PATH = str(PLUGIN_ROOT / "local-chain.json")
 
@@ -121,7 +125,7 @@ def _record(auth_ref, tool, intent, client=None, params_hash=None, run_ref=None)
 
 # 0.1.38 (21 Nov 2026): the session bridge's write rail at Stop (on_stop_inbox). The line below stays bare: the
 # release scripts read the version from it with a closing-quote-at-end-of-line pattern (22 Nov 2026).
-PLUGIN_VERSION = "0.1.61"
+PLUGIN_VERSION = "0.1.62"
 # 16 Nov 2026: was 512 KiB, and a payload cut at the cap failed to parse and exited 0, so a Write or a heredoc over
 # 512 KiB ran with no decision at all (payload_mutation_bench.py). The cap stays as a bound on memory; a payload
 # that reaches it is refused unread in main(), never parsed short.
@@ -2220,6 +2224,19 @@ def classify_destructive_fs(command_text, cwd=None):
         return "attest" if _XK_DESTRUCTIVE_WORD.search(command_text or "") else None
 
 
+def _xk_unscreened(tool_input):
+    """A tool call bigger than the classifier reads is held for a person (15 Dec 2026; xchk-app docs/CONFLICTS.md row 152).
+    With the label module present but unable to say, it holds too: a size it cannot measure is not a small one."""
+    if too_large_to_screen is None:
+        return None
+    try:
+        if too_large_to_screen(tool_input):
+            return "tool call too large for the content screen to read whole"
+    except Exception:
+        return "tool call the content screen could not measure"
+    return None
+
+
 def _xk_escalate(mapped, args, data):
     try:
         if mapped != "terminal":
@@ -2706,7 +2723,7 @@ def on_pre_tool_use(data: dict, cfg: dict, client: XchkClient) -> None:
     # Sent as a claim for the sealed record, never read by the gate: the decision does not depend on it.
     rationale = str(tool_input.get("description") or "").strip()[:300] if isinstance(tool_input, dict) else ""
     # A hold rides `escalate`: the registry turns its allow into a hold for a person and seals the reason.
-    escalate = hold or _xk_escalate(mapped, args, data)
+    escalate = hold or _xk_escalate(mapped, args, data) or _xk_unscreened(tool_input)
     auth = client.authorize(mapped, args, telemetry=model_telemetry(data), escalate=escalate, prompt=f"{HARNESS_LABEL} {tool_name}", danger_desc=summary,
                             run_ticket=ticket, action_area=area_hint,
                             delegation_chain=chain, labels=labels, tags=_cost_current(session_id), rationale=rationale)
