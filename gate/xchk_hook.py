@@ -125,7 +125,7 @@ def _record(auth_ref, tool, intent, client=None, params_hash=None, run_ref=None)
 
 # 0.1.38 (21 Nov 2026): the session bridge's write rail at Stop (on_stop_inbox). The line below stays bare: the
 # release scripts read the version from it with a closing-quote-at-end-of-line pattern (22 Nov 2026).
-PLUGIN_VERSION = "0.1.62"
+PLUGIN_VERSION = "0.1.63"
 # 16 Nov 2026: was 512 KiB, and a payload cut at the cap failed to parse and exited 0, so a Write or a heredoc over
 # 512 KiB ran with no decision at all (payload_mutation_bench.py). The cap stays as a bound on memory; a payload
 # that reaches it is refused unread in main(), never parsed short.
@@ -1619,6 +1619,35 @@ COST_FILE = Path("~/.xchk/cost.json").expanduser()
 _COST_RE = re.compile(r"^\s*xchk\s+cost(?:\s+([A-Za-z0-9][A-Za-z0-9._-]{0,39}))?(?:\s+([a-z0-9][a-z0-9._-]{0,63}))?\s*$")
 
 
+# THE AGENT SAYS HOW A STEP ENDED (23 Dec 2026). A step that ran and never reported its ending turns the plate purple and
+# asks its owner how it ended; Sean, of one he had interrupted himself three days before: "how the hell should I know?",
+# then "you should post that explanation and have me approve". The agent that ran it is the one that knows, so
+#   xchk ended <finished|failed|stopped|unknown> <what happened, and how you know> [-- <the start of that step's command>]
+# typed in a session sends the agent's account to the registry under the plate's key. It is a statement, not a finding:
+# the owner approves it or sets it aside on the plate's page (registry: stepStatementService). Like `xchk cost` it is a
+# message, not an action: nothing of it is ever run, and what the model sees is one line saying where it went.
+_ENDED_RE = re.compile(r"^\s*xchk\s+ended\s+(finished|failed|stopped|unknown)\s+(\S.*?)\s*$", re.S)
+_ENDED_SAID = {"finished": "completed", "failed": "failed", "stopped": "failed", "unknown": "unverifiable"}
+
+
+def _ended_body(command: str, run_ref: str | None = None) -> dict | None:
+    """The registry body for an `xchk ended …` line, or None when the command is not one. Pure."""
+    m = _ENDED_RE.match(command or "")
+    if not m:
+        return None
+    how, rest = m.group(1), " ".join(m.group(2).split())
+    words, _, about = rest.partition(" -- ")
+    words, about = words.strip().strip("\"'").strip(), about.strip().strip("\"'").strip()
+    if how == "stopped" and not words.lower().startswith("stopped"):
+        words = "Stopped before it finished. " + words
+    body = {"said": _ENDED_SAID[how], "words": words[:500]}
+    if about:
+        body["about"] = about[:200]
+    if run_ref and run_ref != "unlicensed":
+        body["runRef"] = run_ref
+    return body
+
+
 def _cost_read() -> dict:
     try:
         d = json.loads(COST_FILE.read_text()) if COST_FILE.is_file() else {}
@@ -1770,7 +1799,9 @@ def on_session_start(data: dict, cfg: dict, client: XchkClient) -> None:
             "additionalContext": (
                 f"This session operates under xChk license {run.get('plate') or ''} "
                 f"as run {run.get('runRef')}. Gated actions require authorization; "
-                f"some will wait for human approval."
+                f"some will wait for human approval. If a step of yours ended without reporting (it was interrupted, or the "
+                f"owner asks how one ended), say so with: xchk ended <finished|failed|stopped|unknown> <what happened> "
+                f"[-- <start of its command>]; the owner then approves your account."
                 # told to whoever is in the session, every time it starts (Sean, 12 Oct 2026: "we can do
                 # whatever provided we tell the user. If it's enabled, it sends prompts")
                 + (f" The first {OBJECTIVE_CHARS} characters of each request typed here are sent to the "
@@ -2684,6 +2715,13 @@ def on_pre_tool_use(data: dict, cfg: dict, client: XchkClient) -> None:
                 note = f" ({run_ref} retagged)"
             _cost_set(session_id, code, ws)
             msg = f"xchk: charged to {code}{' · ' + ws if ws else ''} from now{note}"
+            decide("allow", msg, {**tool_input, "command": f"echo {json.dumps(msg)}"})
+        said = _ended_body(str(tool_input.get("command") or ""), run_ref)
+        if said:
+            st, resp = client.request("POST", "/api/agents/step-statement", body=said)
+            if st != 200:
+                decide("deny", f"xchk: not recorded — {(resp or {}).get('error') or f'http {st}'}")
+            msg = "xchk: on the record as this plate's own account of that step. Its owner approves it or sets it aside; tell them it is waiting on the plate's page."
             decide("allow", msg, {**tool_input, "command": f"echo {json.dumps(msg)}"})
 
     args = {}
