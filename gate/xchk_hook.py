@@ -90,12 +90,29 @@ except Exception:  # pragma: no cover
 _LOCAL_CHAIN_PATH = str(PLUGIN_ROOT / "local-chain.json")
 
 
+def _chain_path():
+    """ONE LOCAL CHAIN PER PLATE (29 Dec 2026). The chain file was one per machine: an entry left waiting by a failed
+    submission was sent by the next session to submit, under THAT session's plate, so two plates on one machine could
+    file each other's entries (a false omission on one, foreign references on the other). A session whose run state
+    is not the harness default (a bound project's plate, or XCHK_STATE_DIR) keeps its chain beside that run state.
+    The machine's own plate keeps the file it has, so its chain does not restart. Any error: the old path."""
+    try:
+        default = Path(f"~/.xchk/{HARNESS}-runs").expanduser()
+        here = Path(STATE_DIR).expanduser()
+        if here != default:
+            here.mkdir(parents=True, exist_ok=True)
+            return str(here / "local-chain.json")
+    except Exception:
+        pass
+    return _LOCAL_CHAIN_PATH
+
+
 def _recorder():
     """Lazy, exception-safe local recorder — never affects a decision."""
     if LocalRecorder is None:
         return None
     try:
-        return LocalRecorder(_LOCAL_CHAIN_PATH)
+        return LocalRecorder(_chain_path())
     except Exception:
         return None
 
@@ -125,7 +142,7 @@ def _record(auth_ref, tool, intent, client=None, params_hash=None, run_ref=None)
 
 # 0.1.38 (21 Nov 2026): the session bridge's write rail at Stop (on_stop_inbox). The line below stays bare: the
 # release scripts read the version from it with a closing-quote-at-end-of-line pattern (22 Nov 2026).
-PLUGIN_VERSION = "0.1.63"
+PLUGIN_VERSION = "0.1.64"
 # 16 Nov 2026: was 512 KiB, and a payload cut at the cap failed to parse and exited 0, so a Write or a heredoc over
 # 512 KiB ran with no decision at all (payload_mutation_bench.py). The cap stays as a bound on memory; a payload
 # that reaches it is refused unread in main(), never parsed short.
